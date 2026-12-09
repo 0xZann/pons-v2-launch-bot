@@ -16,13 +16,16 @@ import {
   BaseError,
   ContractFunctionRevertedError,
 } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
 import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy } from './abi.js';
+import { createWalletStore } from './wallets.js';
 
 // ---------- config ----------
 const {
   BOT_TOKEN,
-  PRIVATE_KEY,
+  PRIVATE_KEY = '',
+  PRIVATE_KEYS = '',
+  WALLET_SECRET = '',
+  DATA_DIR = './data',
   ALLOWED_USER_IDS = '',
   FEE_RECIPIENT = '',
   PINATA_JWT = '',
@@ -31,7 +34,7 @@ const {
 } = process.env;
 
 if (!BOT_TOKEN) throw new Error('BOT_TOKEN belum diisi di .env');
-if (!PRIVATE_KEY) throw new Error('PRIVATE_KEY belum diisi di .env (bikin pakai: npm run wallet)');
+if (!WALLET_SECRET) console.warn('⚠️ WALLET_SECRET kosong, enkripsi wallet pakai BOT_TOKEN. Kalau token bot diganti, wallet tersimpan nggak bisa dibuka.');
 
 const allowed = new Set(
   ALLOWED_USER_IDS.split(',').map((s) => s.trim()).filter(Boolean),
@@ -45,10 +48,15 @@ const robinhood = defineChain({
   blockExplorers: { default: { name: 'Blockscout', url: EXPLORER_URL } },
 });
 
-const account = privateKeyToAccount(PRIVATE_KEY.startsWith('0x') ? PRIVATE_KEY : `0x${PRIVATE_KEY}`);
 const pub = createPublicClient({ chain: robinhood, transport: http(RPC_URL) });
-const wallet = createWalletClient({ account, chain: robinhood, transport: http(RPC_URL) });
-const feeRecipient = FEE_RECIPIENT && isAddress(FEE_RECIPIENT) ? getAddress(FEE_RECIPIENT) : account.address;
+const store = createWalletStore({
+  dataDir: DATA_DIR,
+  secret: WALLET_SECRET || BOT_TOKEN,
+  envKeys: [PRIVATE_KEY, ...PRIVATE_KEYS.split(',')].map((k) => k.trim()).filter(Boolean),
+});
+const fixedFeeRecipient = FEE_RECIPIENT && isAddress(FEE_RECIPIENT) ? getAddress(FEE_RECIPIENT) : null;
+const feeRecipientFor = (address) => fixedFeeRecipient || address;
+const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
 // ---------- helpers ----------
 const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -89,9 +97,9 @@ async function pickLaunchConfig() {
   throw new Error('Nggak ada launch config yang aktif di Pons sekarang.');
 }
 
-async function checkCanLaunch() {
+async function checkCanLaunch(address) {
   try {
-    return await pub.readContract({ address: PONS.factory, abi: factoryAbi, functionName: 'canLaunch', args: [account.address] });
+    return await pub.readContract({ address: PONS.factory, abi: factoryAbi, functionName: 'canLaunch', args: [address] });
   } catch {
     return null; // function not readable — skip the check, simulation will catch it
   }
@@ -204,6 +212,7 @@ function askStep(ctx, s) {
 }
 
 function summary(d) {
+  const w = store.get(d.wallet);
   const tax = (d.tax / 100).toFixed(2).replace(/\.00$/, '');
   return [
     '<b>Cek lagi sebelum launch</b>',
@@ -219,21 +228,27 @@ function summary(d) {
     `Buyback: ${d.buyback ? 'ON' : 'OFF'}`,
     `Dev buy: ${formatEther(d.buyWei)} ETH`,
     `Bebas snipe tax: ${d.exempt.length} wallet`,
-    `Fee ke: <code>${feeRecipient}</code>`,
+    `Wallet launch: <b>${esc(w?.name || '-')}</b> <code>${w ? short(w.address) : '-'}</code>`,
+    `Fee ke: <code>${w ? feeRecipientFor(w.address) : '-'}</code>`,
     '',
     'Pair: ETH · Launch fee dibaca langsung dari kontrak.',
   ].join('\n');
 }
 
 function confirmKeyboard(d) {
-  return new InlineKeyboard()
-    .text(d.buyback ? 'Buyback: ON' : 'Buyback: OFF', 'launch:buyback')
+  const kb = new InlineKeyboard().text(d.buyback ? 'Buyback: ON' : 'Buyback: OFF', 'launch:buyback');
+  if (store.list().length > 1) kb.text('👛 Ganti wallet', 'launch:wallet');
+  return kb
     .row()
     .text('🚀 Launch', 'launch:go')
     .text('Batal', 'launch:cancel');
 }
 
 async function doLaunch(d) {
+  const w = store.get(d.wallet);
+  if (!w) throw new Error('Wallet launch nggak ditemukan. Pilih lagi di /wallets.');
+  const account = w.account;
+  const wallet = createWalletClient({ account, chain: robinhood, transport: http(RPC_URL) });
   const [fee, configId] = await Promise.all([
     pub.readContract({ address: PONS.factory, abi: factoryAbi, functionName: 'launchFee' }),
     pickLaunchConfig(),
@@ -251,7 +266,7 @@ async function doLaunch(d) {
     logo: d.logo,
     description: d.description,
     socials: { twitter: d.twitter, telegram: d.telegram, discord: '', website: d.website, farcaster: '' },
-    creatorFeeRecipient: feeRecipient,
+    creatorFeeRecipient: feeRecipientFor(account.address),
     creatorTaxBps: d.tax,
     buybackEnabled: d.buyback,
     expectedEconomics: economics,
@@ -322,38 +337,158 @@ bot.command('start', (ctx) =>
       '<b>Pons V2 Launcher</b> · Robinhood Chain',
       '',
       '/launch — launch token baru',
-      '/wallet — alamat & saldo wallet bot',
+      '/wallets — daftar wallet, pilih wallet aktif',
+      '/newwallet nama — bikin wallet baru',
+      '/importwallet nama — import private key',
       '/cancel — batalin proses launch',
     ].join('\n'),
     { parse_mode: 'HTML' },
   ),
 );
 
-bot.command('wallet', async (ctx) => {
-  const [bal, can] = await Promise.all([pub.getBalance({ address: account.address }), checkCanLaunch()]);
-  const gate = can === null ? 'nggak bisa dicek' : can ? '✅ boleh launch' : '❌ belum di-whitelist';
+// ---------- wallet management ----------
+const pendingImport = new Map(); // chatId -> name
+
+async function walletsView() {
+  const list = store.list();
+  const active = store.getActive();
+  if (!list.length) {
+    return {
+      text: 'Belum ada wallet.\n\n/newwallet nama — bikin wallet baru\n/importwallet nama — import private key',
+      kb: undefined,
+    };
+  }
+  const rows = await Promise.all(
+    list.map(async (w) => {
+      const [bal, can] = await Promise.all([
+        pub.getBalance({ address: w.address }).catch(() => null),
+        checkCanLaunch(w.address),
+      ]);
+      const gate = can === null ? '?' : can ? '✅' : '❌';
+      const mark = active?.address === w.address ? '👉 ' : '';
+      return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${bal === null ? '?' : formatEther(bal)} ETH · izin Pons ${gate}`;
+    }),
+  );
+  const kb = new InlineKeyboard();
+  for (const w of list) {
+    const isActive = active?.address === w.address;
+    kb.text(`${isActive ? '✅' : 'Pakai'} ${w.name}`.slice(0, 40), `w:use:${w.address}`);
+    kb.text('🔑', `w:key:${w.address}`);
+    if (w.source === 'chat') kb.text('🗑', `w:del:${w.address}`);
+    kb.row();
+  }
+  return {
+    text: `<b>Wallet</b> (👉 = aktif)\n\n${rows.join('\n\n')}\n\n/newwallet · /importwallet · /renamewallet`,
+    kb,
+  };
+}
+
+async function showWallets(ctx, edit = false) {
+  const v = await walletsView();
+  const opts = { parse_mode: 'HTML', reply_markup: v.kb };
+  if (edit) return ctx.editMessageText(v.text, opts).catch(() => {});
+  return ctx.reply(v.text, opts);
+}
+
+bot.command(['wallet', 'wallets'], (ctx) => showWallets(ctx));
+
+bot.command('newwallet', async (ctx) => {
+  const w = store.generate(ctx.match?.trim() || undefined);
   await ctx.reply(
-    `Wallet: <code>${account.address}</code>\nSaldo: ${formatEther(bal)} ETH\nStatus Pons: ${gate}`,
+    `✅ Wallet baru: <b>${esc(w.name)}</b>\n<code>${w.address}</code>\n\nIsi ETH (Robinhood Chain) ke address ini. Backup private key-nya pakai tombol 🔑 di /wallets.`,
     { parse_mode: 'HTML' },
   );
 });
 
+bot.command('importwallet', async (ctx) => {
+  pendingImport.set(ctx.chat.id, ctx.match?.trim() || undefined);
+  await ctx.reply('Kirim private key-nya sekarang. Pesannya bakal langsung gua hapus. Ketik /cancel buat batal.');
+});
+
+bot.command('renamewallet', async (ctx) => {
+  const name = ctx.match?.trim();
+  const w = store.getActive();
+  if (!w) return ctx.reply('Belum ada wallet.');
+  if (!name) return ctx.reply('Pakai: /renamewallet nama baru  (ganti nama wallet yang aktif)');
+  store.rename(w.address, name.slice(0, 32));
+  await ctx.reply(`Nama wallet aktif sekarang: ${name.slice(0, 32)}`);
+});
+
+bot.callbackQuery(/^w:use:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  const w = store.setActive(ctx.match[1]);
+  await ctx.answerCallbackQuery(`Aktif: ${w.name}`);
+  await showWallets(ctx, true);
+});
+
+bot.callbackQuery(/^w:key:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  const w = store.get(ctx.match[1]);
+  if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
+  await ctx.answerCallbackQuery();
+  const msg = await ctx.reply(
+    `🔑 <b>${esc(w.name)}</b>\n<tg-spoiler>${w.pk}</tg-spoiler>\n\nSimpan di tempat aman. Pesan ini kehapus otomatis dalam 60 detik.`,
+    { parse_mode: 'HTML' },
+  );
+  setTimeout(() => ctx.api.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {}), 60_000);
+});
+
+bot.callbackQuery(/^w:del:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  const w = store.get(ctx.match[1]);
+  if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
+  await ctx.answerCallbackQuery();
+  await ctx.reply(
+    `Hapus <b>${esc(w.name)}</b> (<code>${short(w.address)}</code>)?\nPastikan private key udah di-backup dan saldonya udah dipindah.`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: new InlineKeyboard().text('Ya, hapus', `w:delok:${w.address}`).text('Batal', 'w:delno'),
+    },
+  );
+});
+
+bot.callbackQuery(/^w:delok:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  try {
+    store.remove(ctx.match[1]);
+    await ctx.answerCallbackQuery('Dihapus');
+    await ctx.editMessageText('🗑 Wallet dihapus.');
+  } catch (e) {
+    await ctx.answerCallbackQuery(e.message);
+  }
+});
+
+bot.callbackQuery('w:delno', async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.deleteMessage().catch(() => {});
+});
+
 bot.command('cancel', (ctx) => {
   sessions.delete(ctx.chat.id);
+  pendingImport.delete(ctx.chat.id);
   return ctx.reply('Dibatalin.');
 });
 
 bot.command('launch', async (ctx) => {
-  const can = await checkCanLaunch();
+  const w = store.getActive();
+  if (!w) return ctx.reply('Belum ada wallet. Bikin dulu pakai /newwallet atau /importwallet.');
+  const can = await checkCanLaunch(w.address);
   if (can === false) {
-    return ctx.reply('Wallet bot belum boleh launch di Pons (canLaunch = false). Public launch kemungkinan lagi ditutup / butuh whitelist.');
+    await ctx.reply(`⚠️ Wallet aktif (${w.name}) belum boleh launch di Pons (canLaunch = false). Lu masih bisa ganti wallet di langkah terakhir.`);
   }
-  const s = { step: 0, data: { buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
+  const s = { step: 0, data: { wallet: w.address, buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
   sessions.set(ctx.chat.id, s);
   await askStep(ctx, s);
 });
 
 bot.on(['message:text', 'message:photo'], async (ctx) => {
+  if (pendingImport.has(ctx.chat.id) && ctx.message.text && !ctx.message.text.startsWith('/')) {
+    const name = pendingImport.get(ctx.chat.id);
+    pendingImport.delete(ctx.chat.id);
+    await ctx.deleteMessage().catch(() => {});
+    try {
+      const w = store.add(ctx.message.text, name);
+      return ctx.reply(`✅ Wallet di-import: <b>${esc(w.name)}</b>\n<code>${w.address}</code>`, { parse_mode: 'HTML' });
+    } catch (e) {
+      return ctx.reply(`⚠️ ${e.message}`);
+    }
+  }
   const s = sessions.get(ctx.chat.id);
   if (!s || s.step >= STEPS.length) return;
   const step = STEPS[s.step];
@@ -393,6 +528,21 @@ bot.callbackQuery('launch:buyback', async (ctx) => {
   if (!s) return ctx.answerCallbackQuery('Sesi udah habis, /launch lagi.');
   s.data.buyback = !s.data.buyback;
   await ctx.answerCallbackQuery();
+  await ctx.editMessageText(summary(s.data), {
+    parse_mode: 'HTML',
+    reply_markup: confirmKeyboard(s.data),
+    link_preview_options: { is_disabled: true },
+  });
+});
+
+bot.callbackQuery('launch:wallet', async (ctx) => {
+  const s = sessions.get(ctx.chat.id);
+  if (!s) return ctx.answerCallbackQuery('Sesi udah habis, /launch lagi.');
+  if (s.busy) return ctx.answerCallbackQuery('Lagi proses...');
+  s.data.wallet = store.next(s.data.wallet) || s.data.wallet;
+  const w = store.get(s.data.wallet);
+  const can = await checkCanLaunch(w.address);
+  await ctx.answerCallbackQuery(`${w.name}${can === false ? ' · belum di-whitelist Pons' : ''}`);
   await ctx.editMessageText(summary(s.data), {
     parse_mode: 'HTML',
     reply_markup: confirmKeyboard(s.data),
@@ -456,8 +606,9 @@ async function selfCheck() {
   const routerCode = (await pub.getCode({ address: PONS.router })) || '0x';
   const sel = toFunctionSelector(launchAndBuy).slice(2);
   if (!routerCode.includes(sel)) console.warn(`ℹ️ Selector launchAndBuy (${sel}) nggak ketemu di bytecode router.`);
-  const can = await checkCanLaunch();
-  console.log(`Wallet ${account.address} · canLaunch: ${can}`);
+  for (const w of store.list()) {
+    console.log(`Wallet ${w.name} ${w.address} · canLaunch: ${await checkCanLaunch(w.address)}`);
+  }
 }
 
 selfCheck()

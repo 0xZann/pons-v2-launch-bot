@@ -11,21 +11,23 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 - Sampai 31 wallet bundle bebas snipe tax
 - Tombol buyback ON/OFF sebelum konfirmasi
 - Fee launch, launch config, dan economics dibaca langsung dari kontrak. Transaksi disimulasi dulu, jadi kalau bakal gagal, bot kasih tau alasannya tanpa buang gas
-- `/wallet`: alamat, saldo, dan status `canLaunch` dari Pons
+- **Multi-wallet:** `/wallets` buat lihat semua wallet (saldo + status izin Pons) dan pilih yang aktif. `/newwallet nama` bikin wallet baru, `/importwallet nama` import private key (pesannya langsung dihapus bot), `/renamewallet` ganti nama. Tombol 🔑 nampilin private key buat backup (kehapus sendiri setelah 60 detik), tombol 🗑 buat hapus wallet
+- Di layar konfirmasi launch ada tombol **👛 Ganti wallet** buat milih wallet yang dipakai launch itu
 
 ## Setup
 
 1. Bikin bot di @BotFather, ambil tokennya.
 2. `npm install`
-3. `cp .env.example .env`, lalu isi `BOT_TOKEN`.
-4. `npm run wallet`: bikin wallet baru khusus bot, lalu masukin private key-nya ke `PRIVATE_KEY`.
+3. `cp .env.example .env`, lalu isi `BOT_TOKEN`, `ALLOWED_USER_IDS`, dan `WALLET_SECRET` (string acak panjang).
+4. `npm start`, terus di Telegram ketik `/newwallet` atau `/importwallet`.
 5. Isi wallet itu dengan ETH di Robinhood Chain (fee launch sekitar 0.0005 ETH + gas + dev buy).
-6. `npm start`, kirim `/myid` ke bot, masukin ID-nya ke `ALLOWED_USER_IDS`, lalu restart.
 
 ## Hosting
 
 Bot ini proses Node yang jalan terus (long polling), jadi **nggak bisa di Vercel**.
 Pakai VPS, Railway, Render (Background Worker), atau Fly.io. Start command: `npm start`.
+
+**Penting di Railway:** filesystem kehapus tiap redeploy. Biar wallet yang dibikin lewat Telegram nggak ilang, tambahin **Volume** (klik kanan service → Attach Volume, mount path `/data`) lalu isi variable `DATA_DIR=/data`.
 
 ## Catatan penting
 
@@ -35,3 +37,4 @@ Pakai VPS, Railway, Render (Background Worker), atau Fly.io. Start command: `npm
   - Factory `0x7eD598BcEf8bd9Edd8C97A195C6d13f40801EC7e`
   - Router `0xe33E9E479dF8802cb0866d5d05258bEc4cF62948`
 - Jangan pernah commit file `.env`.
+- Private key yang dikirim lewat Telegram tetap lewat server Telegram. Pakai wallet khusus bot, jangan wallet utama.
