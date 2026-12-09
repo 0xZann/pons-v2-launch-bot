@@ -109,16 +109,33 @@ async function uploadToPinata(fileUrl, filename) {
   const img = await fetch(fileUrl);
   if (!img.ok) throw new Error('Gagal download foto dari Telegram');
   const blob = await img.blob();
-  const form = new FormData();
-  form.append('file', blob, filename);
-  const res = await fetch('https://api.pinata.cloud/pinning/pinFileToIPFS', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${PINATA_JWT}` },
-    body: form,
-  });
-  if (!res.ok) throw new Error(`Upload Pinata gagal (${res.status})`);
-  const json = await res.json();
-  return `https://gateway.pinata.cloud/ipfs/${json.IpfsHash}`;
+  const auth = { Authorization: `Bearer ${PINATA_JWT}` };
+
+  // 1) Pinata V3 API (key with Files: Write)
+  const v3 = new FormData();
+  v3.append('file', blob, filename);
+  v3.append('network', 'public');
+  const r3 = await fetch('https://uploads.pinata.cloud/v3/files', { method: 'POST', headers: auth, body: v3 });
+  if (r3.ok) {
+    const j = await r3.json();
+    const cid = j?.data?.cid;
+    if (cid) return `https://gateway.pinata.cloud/ipfs/${cid}`;
+  }
+
+  // 2) Legacy API (key with pinFileToIPFS or Admin)
+  const legacy = new FormData();
+  legacy.append('file', blob, filename);
+  const rl = await fetch('https://api.pinata.cloud/pinning/pinFileToIPFS', { method: 'POST', headers: auth, body: legacy });
+  if (rl.ok) {
+    const j = await rl.json();
+    return `https://gateway.pinata.cloud/ipfs/${j.IpfsHash}`;
+  }
+
+  const body = await rl.text().catch(() => '');
+  console.error('Pinata upload failed', r3.status, rl.status, body.slice(0, 300));
+  throw new Error(
+    `Upload Pinata gagal (${r3.status}/${rl.status}). Cek izin API key: nyalain Files → Write (V3) atau Admin. Sementara kirim link gambar aja.`,
+  );
 }
 
 // ---------- launch wizard ----------
