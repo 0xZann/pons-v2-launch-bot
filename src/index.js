@@ -611,8 +611,38 @@ async function selfCheck() {
   }
 }
 
+process.on('unhandledRejection', (e) => console.error('Unhandled rejection:', e));
+process.on('uncaughtException', (e) => console.error('Uncaught exception:', e));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function startBot() {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await bot.start({
+        drop_pending_updates: attempt === 1,
+        onStart: (me) => console.log(`Bot @${me.username} jalan.`),
+      });
+      return;
+    } catch (e) {
+      const code = e?.error_code ?? e?.error?.error_code;
+      if (code === 401) {
+        console.error('❌ BOT_TOKEN salah / udah di-revoke. Ganti di Variables.');
+        await sleep(60_000);
+      } else if (code === 409) {
+        console.warn('⚠️ Ada instance bot lain yang lagi jalan (409). Coba lagi 5 detik...');
+        await sleep(5_000);
+      } else {
+        console.error('Bot berhenti:', e?.description || e?.message || e);
+        await sleep(5_000);
+      }
+    }
+  }
+}
+
+process.once('SIGTERM', () => bot.stop());
+process.once('SIGINT', () => bot.stop());
+
 selfCheck()
   .catch((e) => console.warn('Self-check gagal:', e.shortMessage || e.message))
-  .finally(() => {
-    bot.start({ onStart: (me) => console.log(`Bot @${me.username} jalan.`) });
-  });
+  .finally(startBot);
