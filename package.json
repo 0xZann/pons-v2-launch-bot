@@ -1,0 +1,19 @@
+{
+  "name": "pons-launch-bot",
+  "version": "1.0.0",
+  "description": "Telegram bot to launch tokens on Pons V2 (Robinhood Chain)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "wallet": "node src/newWallet.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "grammy": "^1.30.0",
+    "viem": "^2.21.0"
+  }
+}
