@@ -5,7 +5,8 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 
 ## Fitur
 
-- **Menu:** `/start` atau `/menu` nampilin tombol (Launch, Wallet, Claim, Wallet baru, Import, Track). Semua perintah juga ada di tombol **Menu** di samping kolom chat Telegram
+- **Menu:** `/start` atau `/menu` nampilin tombol (Launch, Wallet, Claim, Wallet baru, Import, Track, Kirim). Semua perintah juga ada di tombol **Menu** di samping kolom chat Telegram
+- **`/send`**: kirim ETH, USDG, PONS, atau token apa aja (paste CA) dari wallet bot ke address lain. Bisa ketik `max` buat kirim semua (buat ETH otomatis disisain buat gas). Ada layar konfirmasi + tombol 👛 Ganti wallet sebelum kirim
 - `/track CA [CA_curve]`: daftarin token yang di-launch sebelum fitur claim ada, biar tombol Sweep-nya muncul di `/claim`
 
 - `/launch`: wizard 11 langkah (nama, ticker, logo, deskripsi, X, Telegram, website, creator tax, **pair**, dev buy, wallet bebas snipe tax)

@@ -454,7 +454,9 @@ function menuKeyboard() {
     .text('📥 Import wallet', 'm:import')
     .row()
     .text('💼 Coin saya', 'm:holdings')
-    .text('📌 Track token', 'm:track');
+    .text('📌 Track token', 'm:track')
+    .row()
+    .text('📤 Kirim ETH / token', 'm:send');
 }
 
 async function startCmd(ctx) {
@@ -848,6 +850,8 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
     case 'import':
       pendingImport.set(ctx.chat.id, undefined);
       return ctx.reply('Kirim private key-nya sekarang. Pesannya bakal langsung gua hapus. Ketik /cancel buat batal.');
+    case 'send':
+      return sendCmd(ctx);
     case 'track':
       pendingTrack.add(ctx.chat.id);
       return ctx.reply('Paste CA token yang mau di-track (boleh tambah CA curve di belakangnya, pisah spasi).');
@@ -955,8 +959,205 @@ bot.callbackQuery(/^h:s(50|100):(\d+)$/, (ctx) =>
   }, 'Sell'),
 );
 
+// ---------- send ETH / token ----------
+const sendSessions = new Map(); // chatId -> { step, wallet, asset, to, amount, max, busy }
+const NATIVE = { address: null, symbol: 'ETH', decimals: 18 };
+
+async function resolveSendAsset(input) {
+  const t = input.trim().replace(/^\$/, '');
+  if (t.toLowerCase() === 'eth') return NATIVE;
+  const preset = PRESET_PAIRS.find((p) => p.symbol.toLowerCase() === t.toLowerCase());
+  const address = preset ? getAddress(preset.address) : isAddress(t) ? getAddress(t) : null;
+  if (!address) throw new Error('Tap tombol token, atau paste CA token-nya.');
+  if (address === zeroAddress) return NATIVE;
+  const decimals = await pub.readContract({ address, abi: erc20Abi, functionName: 'decimals' }).catch(() => null);
+  if (decimals === null) throw new Error('Itu bukan token ERC-20 di Robinhood Chain (decimals nggak kebaca).');
+  const symbol = await pub.readContract({ address, abi: erc20Abi, functionName: 'symbol' }).catch(() => preset?.symbol || short(address));
+  return { address, symbol, decimals: Number(decimals) };
+}
+
+const assetBalance = (asset, owner) =>
+  asset.address
+    ? pub.readContract({ address: asset.address, abi: erc20Abi, functionName: 'balanceOf', args: [owner] })
+    : pub.getBalance({ address: owner });
+
+// Max ETH that can be sent after reserving gas (with a 30% buffer).
+async function ethSendPlan(w, to, bal) {
+  const fees = await pub.estimateFeesPerGas();
+  const gas = await pub.estimateGas({ account: w.account, to, value: 0n });
+  const gasLimit = (gas * 13n) / 10n;
+  const cost = gasLimit * fees.maxFeePerGas;
+  return { gasLimit, fees, cost, sendable: bal > cost ? bal - cost : 0n };
+}
+
+function sendSummary(s) {
+  const w = store.get(s.wallet);
+  const lines = [
+    '<b>📤 Cek lagi sebelum kirim</b>',
+    '',
+    `Dari: <b>${esc(w?.name || '-')}</b> <code>${w ? short(w.address) : '-'}</code>`,
+    `Ke: <code>${s.to}</code>`,
+    `Jumlah: <b>${s.max ? 'SEMUA (max)' : fmtUnits(s.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b>`,
+  ];
+  if (s.asset.address) lines.push(`Token: <code>${s.asset.address}</code>`);
+  lines.push('', '⚠️ Transfer on-chain <b>nggak bisa dibatalin</b>. Pastikan address tujuan bener dan ada di Robinhood Chain.');
+  return lines.join('\n');
+}
+
+function sendConfirmKb() {
+  const kb = new InlineKeyboard();
+  if (store.list().length > 1) kb.text('👛 Ganti wallet', 'snd:wallet').row();
+  return kb.text('📤 Kirim', 'snd:go').text('Batal', 'snd:cancel');
+}
+
+async function sendCmd(ctx) {
+  const w = store.getActive();
+  if (!w) return ctx.reply('Belum ada wallet. Bikin dulu pakai /newwallet atau /importwallet.');
+  sessions.delete(ctx.chat.id);
+  pendingTrack.delete(ctx.chat.id);
+  pendingImport.delete(ctx.chat.id);
+  sendSessions.set(ctx.chat.id, { step: 'asset', wallet: w.address });
+  const kb = new InlineKeyboard().text('ETH', 'snd:a:ETH');
+  PRESET_PAIRS.filter((p) => p.address !== zeroAddress).forEach((p) => kb.text(p.symbol, `snd:a:${p.symbol}`));
+  return ctx.reply(
+    `📤 <b>Kirim</b> dari <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\n\nMau kirim apa? Tap tombol, atau paste CA token lain (misal token hasil launch).`,
+    { parse_mode: 'HTML', reply_markup: kb },
+  );
+}
+
+async function sendPickAsset(ctx, s, input) {
+  s.asset = await resolveSendAsset(input);
+  s.step = 'to';
+  return ctx.reply(`Kirim <b>${esc(s.asset.symbol)}</b>. Paste <b>address tujuan</b>:`, { parse_mode: 'HTML' });
+}
+
+async function sendStep(ctx, s, text) {
+  if (s.step === 'asset') return sendPickAsset(ctx, s, text);
+  if (s.step === 'to') {
+    if (!isAddress(text)) throw new Error('Address nggak valid. Harus 0x... 42 karakter.');
+    const to = getAddress(text);
+    if (to === zeroAddress) throw new Error('Nggak bisa kirim ke address 0x0.');
+    if (to === s.wallet) throw new Error('Itu address wallet pengirim sendiri.');
+    s.to = to;
+    s.step = 'amount';
+    const bal = await assetBalance(s.asset, s.wallet).catch(() => null);
+    return ctx.reply(
+      `Saldo: <b>${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${esc(s.asset.symbol)}</b>\n\nKirim <b>berapa</b>? Contoh: ${s.asset.address ? '1000' : '0.01'}, atau ketik <b>max</b> buat semua${s.asset.address ? '' : ' (dipotong gas)'}.`,
+      { parse_mode: 'HTML' },
+    );
+  }
+  if (s.step === 'amount') {
+    const v = text.toLowerCase().replace(',', '.');
+    if (['max', 'all', 'semua'].includes(v)) {
+      s.max = true;
+      s.amount = 0n;
+    } else {
+      if (!/^\d*\.?\d+$/.test(v)) throw new Error('Isi angka, contoh 0.01, atau ketik max.');
+      const amount = parseUnits(v, s.asset.decimals);
+      if (amount <= 0n) throw new Error('Jumlah harus lebih dari 0.');
+      const bal = await assetBalance(s.asset, s.wallet);
+      if (amount > bal) throw new Error(`Saldo kurang. Punya ${fmtUnits(bal, s.asset.decimals)} ${s.asset.symbol}.`);
+      s.max = false;
+      s.amount = amount;
+    }
+    s.step = 'confirm';
+    return ctx.reply(sendSummary(s), { parse_mode: 'HTML', reply_markup: sendConfirmKb() });
+  }
+}
+
+async function doSend(s) {
+  const w = store.get(s.wallet);
+  if (!w) throw new Error('Wallet pengirim nggak ditemukan.');
+  const bal = await assetBalance(s.asset, w.address);
+  if (s.asset.address) {
+    const amount = s.max ? bal : s.amount;
+    if (amount === 0n) throw new Error(`Saldo ${s.asset.symbol} kosong.`);
+    if (amount > bal) throw new Error(`Saldo kurang. Punya ${fmtUnits(bal, s.asset.decimals)} ${s.asset.symbol}.`);
+    const hash = await sendTx(w, { address: s.asset.address, abi: erc20Abi, functionName: 'transfer', args: [s.to, amount] });
+    return { hash, amount };
+  }
+  const plan = await ethSendPlan(w, s.to, bal);
+  const amount = s.max ? plan.sendable : s.amount;
+  if (amount === 0n) throw new Error('Saldo ETH nggak cukup buat bayar gas.');
+  if (amount + plan.cost > bal) throw new Error(`ETH nggak cukup buat jumlah + gas. Maks bisa kirim ~${fmtUnits(plan.sendable)} ETH (ketik max).`);
+  const wallet = createWalletClient({ account: w.account, chain: robinhood, transport: http(RPC_URL) });
+  const hash = await wallet.sendTransaction({
+    to: s.to,
+    value: amount,
+    gas: plan.gasLimit,
+    maxFeePerGas: plan.fees.maxFeePerGas,
+    maxPriorityFeePerGas: plan.fees.maxPriorityFeePerGas,
+  });
+  const receipt = await pub.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error(`Transaksi gagal: ${hash}`);
+  return { hash, amount };
+}
+
+bot.command('send', (ctx) => sendCmd(ctx));
+
+bot.callbackQuery(/^snd:a:(\w+)$/, async (ctx) => {
+  const s = sendSessions.get(ctx.chat.id);
+  if (!s || s.step !== 'asset') return ctx.answerCallbackQuery('Sesi udah habis, /send lagi.');
+  await ctx.answerCallbackQuery();
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  try {
+    await sendPickAsset(ctx, s, ctx.match[1]);
+  } catch (e) {
+    await ctx.reply(`⚠️ ${esc(e.message)}`);
+  }
+});
+
+bot.callbackQuery('snd:wallet', async (ctx) => {
+  const s = sendSessions.get(ctx.chat.id);
+  if (!s || s.step !== 'confirm') return ctx.answerCallbackQuery('Sesi udah habis, /send lagi.');
+  if (s.busy) return ctx.answerCallbackQuery('Lagi proses...');
+  let next = store.next(s.wallet);
+  if (next === s.to) next = store.next(next);
+  s.wallet = next || s.wallet;
+  const w = store.get(s.wallet);
+  const bal = await assetBalance(s.asset, w.address).catch(() => null);
+  await ctx.answerCallbackQuery(`${w.name} · ${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${s.asset.symbol}`);
+  await ctx.editMessageText(sendSummary(s), { parse_mode: 'HTML', reply_markup: sendConfirmKb() }).catch(() => {});
+});
+
+bot.callbackQuery('snd:cancel', async (ctx) => {
+  sendSessions.delete(ctx.chat.id);
+  await ctx.answerCallbackQuery();
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  await ctx.reply('Kirim dibatalin.');
+});
+
+bot.callbackQuery('snd:go', async (ctx) => {
+  const s = sendSessions.get(ctx.chat.id);
+  if (!s || s.step !== 'confirm') return ctx.answerCallbackQuery('Sesi udah habis, /send lagi.');
+  if (s.busy) return ctx.answerCallbackQuery('Lagi proses...');
+  s.busy = true;
+  await ctx.answerCallbackQuery('Ngirim...');
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  const status = await ctx.reply('⏳ Kirim transaksi ke Robinhood Chain...');
+  try {
+    const r = await doSend(s);
+    sendSessions.delete(ctx.chat.id);
+    const w = store.get(s.wallet);
+    await ctx.api.editMessageText(
+      ctx.chat.id,
+      status.message_id,
+      `✅ Kekirim <b>${fmtUnits(r.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b> dari <b>${esc(w?.name || '')}</b> ke <code>${s.to}</code>\n${txLink(r.hash)}`,
+      { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
+    );
+  } catch (e) {
+    s.busy = false;
+    console.error('send error:', e);
+    await ctx.api.editMessageText(ctx.chat.id, status.message_id, `❌ Kirim gagal: ${esc(explainError(e))}`, {
+      parse_mode: 'HTML',
+      reply_markup: sendConfirmKb(),
+    });
+  }
+});
+
 bot.command('cancel', (ctx) => {
   sessions.delete(ctx.chat.id);
+  sendSessions.delete(ctx.chat.id);
   pendingImport.delete(ctx.chat.id);
   pendingTrack.delete(ctx.chat.id);
   return ctx.reply('Dibatalin.');
@@ -971,6 +1172,7 @@ async function launchCmd(ctx) {
   if (can === false) {
     await ctx.reply(`⚠️ Wallet aktif (${w.name}) belum boleh launch di Pons (canLaunch = false). Lu masih bisa ganti wallet di langkah terakhir.`);
   }
+  sendSessions.delete(ctx.chat.id);
   const s = { step: 0, data: { wallet: w.address, pair: ETH_PAIR, buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
   sessions.set(ctx.chat.id, s);
   await askStep(ctx, s);
@@ -986,6 +1188,14 @@ bot.on(['message:text', 'message:photo'], async (ctx) => {
       return ctx.reply(`✅ Wallet di-import: <b>${esc(w.name)}</b>\n<code>${w.address}</code>`, { parse_mode: 'HTML' });
     } catch (e) {
       return ctx.reply(`⚠️ ${e.message}`);
+    }
+  }
+  const snd = sendSessions.get(ctx.chat.id);
+  if (snd && snd.step !== 'confirm' && ctx.message.text && !ctx.message.text.startsWith('/')) {
+    try {
+      return await sendStep(ctx, snd, ctx.message.text.trim());
+    } catch (e) {
+      return ctx.reply(`⚠️ ${esc(e.shortMessage || e.message)}`);
     }
   }
   if (pendingTrack.has(ctx.chat.id) && ctx.message.text && !ctx.message.text.startsWith('/')) {
@@ -1143,6 +1353,7 @@ async function setCommandMenu() {
       { command: 'wallets', description: 'Daftar wallet & pilih wallet aktif' },
       { command: 'claim', description: 'Cek & claim creator fee' },
       { command: 'holdings', description: 'Coin yang dipegang: burn / sell' },
+      { command: 'send', description: 'Kirim ETH / token ke address lain' },
       { command: 'track', description: 'Daftarin token lama buat sweep' },
       { command: 'newwallet', description: 'Bikin wallet baru' },
       { command: 'importwallet', description: 'Import private key' },
