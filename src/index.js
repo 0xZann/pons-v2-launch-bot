@@ -868,11 +868,18 @@ async function holdingsCmd(ctx) {
   const lines = ['<b>💼 Coin saya</b>', ''];
   const seen = new Set();
   const launches = loadLaunches().filter((l) => (seen.has(l.token) ? false : seen.add(l.token)));
-  for (const w of store.list()) {
-    for (const l of launches) {
-      const bal = await pub.readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => 0n);
-      if (bal === 0n) continue;
-      const grad = await pub.readContract({ address: l.curve, abi: curveTradeAbi, functionName: 'readyToGraduate' }).catch(() => false);
+  const combos = store.list().flatMap((w) => launches.map((l) => ({ w, l })));
+  const bals = await Promise.all(
+    combos.map(({ w, l }) => pub.readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => 0n)),
+  );
+  const held = combos.map((c, i) => ({ ...c, bal: bals[i] })).filter((c) => c.bal > 0n);
+  const grads = await Promise.all(
+    held.map(({ l }) => pub.readContract({ address: l.curve, abi: curveTradeAbi, functionName: 'readyToGraduate' }).catch(() => false)),
+  );
+  for (let i = 0; i < held.length; i++) {
+    {
+      const { w, l, bal } = held[i];
+      const grad = grads[i];
       const id = String(++holdSeq);
       holdTargets.set(id, { wallet: w.address, token: l.token, curve: l.curve, symbol: l.symbol, bal, pair: l.pair || ETH_PAIR });
       lines.push(`$${esc(l.symbol)} · ${fmtUnits(bal)} · <b>${esc(w.name)}</b>${grad ? ' · udah graduate' : ''}`);
