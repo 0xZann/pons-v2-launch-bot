@@ -190,7 +190,7 @@ async function resolvePair(input) {
 
 const fmtUnits = (v, dec = 18) => {
   const n = Number(formatUnits(v, dec));
-  return n === 0 ? '0' : n < 0.000001 ? '<0.000001' : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+  return n === 0 ? '0' : n < 0.000001 ? '~0' : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 };
 
 // ---------- launch wizard ----------
