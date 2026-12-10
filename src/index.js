@@ -549,8 +549,8 @@ bot.callbackQuery(/^w:key:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
   await ctx.answerCallbackQuery();
   const msg = await ctx.reply(
-    `🔑 <b>${esc(w.name)}</b>\n<tg-spoiler>${w.pk}</tg-spoiler>\n\nSimpan di tempat aman. Pesan ini kehapus otomatis dalam 60 detik.`,
-    { parse_mode: 'HTML' },
+    `🔑 <b>${esc(w.name)}</b>\n<code>${w.pk}</code>\n\nTap key di atas atau tombol 📋 buat langsung nyalin. Pesan ini kehapus otomatis dalam 60 detik.`,
+    { parse_mode: 'HTML', reply_markup: new InlineKeyboard().add({ text: '📋 Salin private key', copy_text: { text: w.pk } }) },
   );
   setTimeout(() => ctx.api.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {}), 60_000);
 });
@@ -1050,8 +1050,46 @@ async function setCommandMenu() {
   await bot.api.setChatMenuButton({ menu_button: { type: 'commands' } }).catch(() => {});
 }
 
+// ---------- incoming transfer notifications ----------
+const lastBal = new Map(); // `${wallet}:${asset}` -> bigint
+async function checkIncoming() {
+  const assets = [{ address: null, symbol: 'ETH', decimals: 18 }, ...PRESET_PAIRS.filter((p) => p.address !== zeroAddress).map((p) => ({ address: getAddress(p.address), symbol: p.symbol, decimals: null }))];
+  for (const a of assets) {
+    if (a.decimals == null) a.decimals = Number(await pub.readContract({ address: a.address, abi: erc20Abi, functionName: 'decimals' }).catch(() => 18));
+  }
+  for (const w of store.list()) {
+    for (const a of assets) {
+      const bal = a.address
+        ? await pub.readContract({ address: a.address, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => null)
+        : await pub.getBalance({ address: w.address }).catch(() => null);
+      if (bal === null) continue;
+      const key = `${w.address}:${a.symbol}`;
+      const prev = lastBal.get(key);
+      lastBal.set(key, bal);
+      if (prev !== undefined && bal > prev) {
+        const text = `📥 <b>Transfer masuk</b>\n+${fmtUnits(bal - prev, a.decimals)} ${a.symbol} ke <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSaldo: ${fmtUnits(bal, a.decimals)} ${a.symbol}`;
+        for (const id of allowed) await bot.api.sendMessage(id, text, { parse_mode: 'HTML' }).catch(() => {});
+      }
+    }
+  }
+}
+function startWatcher() {
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await checkIncoming();
+    } catch (e) {
+      console.warn('Watcher error:', e.message);
+    }
+    running = false;
+  }, 20_000);
+}
+
 async function startBot() {
   await setCommandMenu();
+  startWatcher();
   for (let attempt = 1; ; attempt++) {
     try {
       await bot.start({
