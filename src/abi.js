@@ -204,3 +204,8 @@ export const PRESET_PAIRS = [
   { symbol: 'USDG', address: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168' },
   { symbol: 'PONS', address: '0x39dBED3a2bd333467115dE45665cC57F813C4571' },
 ];
+
+export const curveTradeAbi = [
+  { type: 'function', name: 'sell', stateMutability: 'nonpayable', inputs: [{ name: 'tokensIn', type: 'uint256' }, { name: 'minQuoteOut', type: 'uint256' }, { name: 'recipient', type: 'address' }], outputs: [{ name: 'quoteOut', type: 'uint256' }] },
+  { type: 'function', name: 'readyToGraduate', stateMutability: 'view', inputs: [], outputs: [{ type: 'bool' }] },
+];

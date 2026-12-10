@@ -19,7 +19,7 @@ import {
   BaseError,
   ContractFunctionRevertedError,
 } from 'viem';
-import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, escrowAbi, curveAbi, pairAbi, escrowTokenAbi, PRESET_PAIRS } from './abi.js';
+import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, escrowAbi, curveAbi, pairAbi, escrowTokenAbi, PRESET_PAIRS, curveTradeAbi } from './abi.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWalletStore } from './wallets.js';
@@ -453,7 +453,8 @@ function menuKeyboard() {
     .text('➕ Wallet baru', 'm:new')
     .text('📥 Import wallet', 'm:import')
     .row()
-    .text('📌 Track token lama', 'm:track');
+    .text('💼 Coin saya', 'm:holdings')
+    .text('📌 Track token', 'm:track');
 }
 
 async function startCmd(ctx) {
@@ -835,6 +836,8 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
       return showWallets(ctx);
     case 'claim':
       return claimCmd(ctx);
+    case 'holdings':
+      return holdingsCmd(ctx);
     case 'new': {
       const w = store.generate();
       return ctx.reply(
@@ -852,6 +855,83 @@ bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
       return startCmd(ctx);
   }
 });
+
+// ---------- holdings: burn / sell ----------
+const DEAD = '0x000000000000000000000000000000000000dEaD';
+const holdTargets = new Map(); // id -> { wallet, token, curve, symbol, bal, pair }
+let holdSeq = 0;
+
+async function holdingsCmd(ctx) {
+  const msg = await ctx.reply('⏳ Ngecek coin di wallet...');
+  holdTargets.clear();
+  const kb = new InlineKeyboard();
+  const lines = ['<b>💼 Coin saya</b>', ''];
+  const seen = new Set();
+  const launches = loadLaunches().filter((l) => (seen.has(l.token) ? false : seen.add(l.token)));
+  for (const w of store.list()) {
+    for (const l of launches) {
+      const bal = await pub.readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => 0n);
+      if (bal === 0n) continue;
+      const grad = await pub.readContract({ address: l.curve, abi: curveTradeAbi, functionName: 'readyToGraduate' }).catch(() => false);
+      const id = String(++holdSeq);
+      holdTargets.set(id, { wallet: w.address, token: l.token, curve: l.curve, symbol: l.symbol, bal, pair: l.pair || ETH_PAIR });
+      lines.push(`$${esc(l.symbol)} · ${fmtUnits(bal)} · <b>${esc(w.name)}</b>${grad ? ' · udah graduate' : ''}`);
+      kb.text(`🔥 Burn $${l.symbol}`.slice(0, 40), `h:b:${id}`);
+      if (!grad) kb.text('💰 Sell 50%', `h:s50:${id}`).text('💰 Sell 100%', `h:s100:${id}`);
+      kb.row();
+    }
+  }
+  if (lines.length === 2) lines.push('Belum ada coin. Coin yang kebaca cuma token yang di-launch / di-/track lewat bot.');
+  else lines.push('', '<i>Sell lewat curve Pons (sebelum graduate), slippage maks 5%.</i>');
+  kb.text('🔄 Refresh', 'm:holdings');
+  await ctx.api.editMessageText(ctx.chat.id, msg.message_id, lines.join('\n'), { parse_mode: 'HTML', reply_markup: kb });
+}
+bot.command('holdings', (ctx) => holdingsCmd(ctx));
+
+bot.callbackQuery(/^h:b:(\d+)$/, async (ctx) => {
+  const t = holdTargets.get(ctx.match[1]);
+  if (!t) return ctx.answerCallbackQuery('Data kedaluwarsa, tap Refresh.');
+  await ctx.answerCallbackQuery();
+  await ctx.reply(`🔥 Burn <b>${fmtUnits(t.bal)} $${esc(t.symbol)}</b>? Token dikirim ke address dead dan <b>nggak bisa balik</b>.`, {
+    parse_mode: 'HTML',
+    reply_markup: new InlineKeyboard().text('Ya, burn', `h:bok:${ctx.match[1]}`).text('Batal', 'w:delno'),
+  });
+});
+
+async function runHold(ctx, id, fn, label) {
+  const t = holdTargets.get(id);
+  if (!t) return ctx.answerCallbackQuery('Data kedaluwarsa, tap Refresh.');
+  const w = store.get(t.wallet);
+  if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
+  await ctx.answerCallbackQuery(`${label}...`);
+  try {
+    const text = await fn(t, w);
+    holdTargets.delete(id);
+    await ctx.reply(text, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  } catch (e) {
+    await ctx.reply(`❌ ${label} gagal: ${esc(explainError(e))}`, { parse_mode: 'HTML' });
+  }
+}
+
+bot.callbackQuery(/^h:bok:(\d+)$/, (ctx) =>
+  runHold(ctx, ctx.match[1], async (t, w) => {
+    const hash = await sendTx(w, { address: t.token, abi: erc20Abi, functionName: 'transfer', args: [DEAD, t.bal] });
+    await ctx.deleteMessage().catch(() => {});
+    return `🔥 ${fmtUnits(t.bal)} $${esc(t.symbol)} udah di-burn. ${txLink(hash)}`;
+  }, 'Burn'),
+);
+
+bot.callbackQuery(/^h:s(50|100):(\d+)$/, (ctx) =>
+  runHold(ctx, ctx.match[2], async (t, w) => {
+    const amt = ctx.match[1] === '50' ? t.bal / 2n : t.bal;
+    const allowance = await pub.readContract({ address: t.token, abi: erc20Abi, functionName: 'allowance', args: [w.address, t.curve] });
+    if (allowance < amt) await sendTx(w, { address: t.token, abi: erc20Abi, functionName: 'approve', args: [t.curve, amt] });
+    const { result: out } = await pub.simulateContract({ account: w.account, address: t.curve, abi: curveTradeAbi, functionName: 'sell', args: [amt, 0n, w.address] });
+    const minOut = (out * 95n) / 100n;
+    const hash = await sendTx(w, { address: t.curve, abi: curveTradeAbi, functionName: 'sell', args: [amt, minOut, w.address] });
+    return `💰 Kejual ${fmtUnits(amt)} $${esc(t.symbol)} ≈ ${fmtUnits(out, t.pair.decimals)} ${esc(t.pair.symbol)}. ${txLink(hash)}`;
+  }, 'Sell'),
+);
 
 bot.command('cancel', (ctx) => {
   sessions.delete(ctx.chat.id);
@@ -1040,6 +1120,7 @@ async function setCommandMenu() {
       { command: 'launch', description: 'Launch token baru' },
       { command: 'wallets', description: 'Daftar wallet & pilih wallet aktif' },
       { command: 'claim', description: 'Cek & claim creator fee' },
+      { command: 'holdings', description: 'Coin yang dipegang: burn / sell' },
       { command: 'track', description: 'Daftarin token lama buat sweep' },
       { command: 'newwallet', description: 'Bikin wallet baru' },
       { command: 'importwallet', description: 'Import private key' },
