@@ -1073,7 +1073,10 @@ async function checkIncoming() {
     }
   }
 }
+let watcherOn = false;
 function startWatcher() {
+  if (watcherOn) return;
+  watcherOn = true;
   let running = false;
   setInterval(async () => {
     if (running) return;
