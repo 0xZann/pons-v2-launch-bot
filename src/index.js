@@ -53,7 +53,7 @@ const robinhood = defineChain({
   blockExplorers: { default: { name: 'Blockscout', url: EXPLORER_URL } },
 });
 
-const pub = createPublicClient({ chain: robinhood, transport: http(RPC_URL) });
+const pub = createPublicClient({ chain: robinhood, transport: http(RPC_URL, { timeout: 8_000, retryCount: 1 }), batch: { multicall: true } });
 const store = createWalletStore({
   dataDir: DATA_DIR,
   secret: WALLET_SECRET || BOT_TOKEN,
@@ -863,6 +863,21 @@ let holdSeq = 0;
 
 async function holdingsCmd(ctx) {
   const msg = await ctx.reply('⏳ Ngecek coin di wallet...');
+  const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('RPC kelamaan (>25 detik). Coba lagi bentar.')), 25_000));
+  try {
+    await Promise.race([holdingsInner(ctx, msg), timeout]);
+  } catch (e) {
+    console.error('holdings error:', e);
+    await ctx.api
+      .editMessageText(ctx.chat.id, msg.message_id, `❌ Gagal ngecek coin: ${esc(e.shortMessage || e.message)}`, {
+        parse_mode: 'HTML',
+        reply_markup: new InlineKeyboard().text('🔄 Coba lagi', 'm:holdings'),
+      })
+      .catch(() => {});
+  }
+}
+
+async function holdingsInner(ctx, msg) {
   holdTargets.clear();
   const kb = new InlineKeyboard();
   const lines = ['<b>💼 Coin saya</b>', ''];
