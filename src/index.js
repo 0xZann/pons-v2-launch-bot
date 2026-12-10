@@ -16,7 +16,9 @@ import {
   BaseError,
   ContractFunctionRevertedError,
 } from 'viem';
-import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy } from './abi.js';
+import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, escrowAbi, curveAbi } from './abi.js';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createWalletStore } from './wallets.js';
 
 // ---------- config ----------
@@ -57,6 +59,22 @@ const store = createWalletStore({
 const fixedFeeRecipient = FEE_RECIPIENT && isAddress(FEE_RECIPIENT) ? getAddress(FEE_RECIPIENT) : null;
 const feeRecipientFor = (address) => fixedFeeRecipient || address;
 const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+
+// launches made by this bot (used to find curves to sweep)
+const launchesFile = join(DATA_DIR, 'launches.json');
+const loadLaunches = () => {
+  try {
+    return existsSync(launchesFile) ? JSON.parse(readFileSync(launchesFile, 'utf8')) : [];
+  } catch {
+    return [];
+  }
+};
+function saveLaunch(entry) {
+  const all = loadLaunches();
+  all.push(entry);
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(launchesFile, JSON.stringify(all, null, 2));
+}
 
 // ---------- helpers ----------
 const esc = (s = '') => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -355,6 +373,7 @@ bot.command('start', (ctx) =>
       '',
       '/launch — launch token baru',
       '/wallets — daftar wallet, pilih wallet aktif',
+      '/claim — cek & claim creator fee',
       '/newwallet nama — bikin wallet baru',
       '/importwallet nama — import private key',
       '/cancel — batalin proses launch',
@@ -476,6 +495,114 @@ bot.callbackQuery('w:delno', async (ctx) => {
   await ctx.deleteMessage().catch(() => {});
 });
 
+
+// ---------- creator fee claim ----------
+const fmt = (wei) => {
+  const n = Number(formatEther(wei));
+  return n === 0 ? '0' : n < 0.000001 ? '<0.000001' : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+};
+
+async function claimView() {
+  const wallets = store.list();
+  if (!wallets.length) return { text: 'Belum ada wallet.', kb: undefined };
+  const kb = new InlineKeyboard();
+  const lines = ['<b>Creator fee</b>', ''];
+
+  if (fixedFeeRecipient && !store.get(fixedFeeRecipient)) {
+    lines.push(`⚠️ FEE_RECIPIENT diset ke <code>${short(fixedFeeRecipient)}</code> (bukan wallet bot), jadi fee token baru harus di-claim dari wallet itu.`, '');
+  }
+
+  for (const w of wallets) {
+    const bal = await pub
+      .readContract({ address: PONS.feeEscrow, abi: escrowAbi, functionName: 'balanceOf', args: [w.address] })
+      .catch(() => null);
+    lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: <b>${bal === null ? '?' : fmt(bal)} ETH</b>`);
+    if (bal && bal > 0n) kb.text(`💸 Claim ${fmt(bal)} ETH · ${w.name}`.slice(0, 60), `c:claim:${w.address}`).row();
+  }
+
+  const launches = loadLaunches().slice(-15);
+  const pending = [];
+  for (const l of launches) {
+    const [q, t] = await Promise.all([
+      pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'quoteFeeBalance' }).catch(() => 0n),
+      pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'creatorTaxBalance' }).catch(() => 0n),
+    ]);
+    if (q + t > 0n) pending.push({ ...l, total: q + t });
+  }
+  if (pending.length) {
+    lines.push('', '<b>Fee nyangkut di curve</b> (perlu di-sweep dulu ke escrow):');
+    for (const p of pending) {
+      lines.push(`$${esc(p.symbol)}: ${fmt(p.total)} ETH (total, belum dipotong bagian protokol)`);
+      kb.text(`🧹 Sweep $${p.symbol}`.slice(0, 60), `c:sweep:${p.curve}`).row();
+    }
+  }
+
+  lines.push('', '<i>Fee token yang udah graduate di-sweep otomatis sama operator Pons, tinggal claim.</i>');
+  kb.text('🔄 Refresh', 'c:refresh');
+  return { text: lines.join('\n'), kb };
+}
+
+async function showClaim(ctx, edit = false) {
+  const v = await claimView();
+  const opts = { parse_mode: 'HTML', reply_markup: v.kb };
+  if (edit) return ctx.editMessageText(v.text, opts).catch(() => {});
+  return ctx.reply(v.text, opts);
+}
+
+async function sendTx(w, params) {
+  const { request } = await pub.simulateContract({ account: w.account, ...params });
+  const wallet = createWalletClient({ account: w.account, chain: robinhood, transport: http(RPC_URL) });
+  const hash = await wallet.writeContract(request);
+  const receipt = await pub.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error('Transaksi gagal');
+  return hash;
+}
+
+bot.command('claim', async (ctx) => {
+  const msg = await ctx.reply('⏳ Ngecek fee...');
+  const v = await claimView();
+  await ctx.api.editMessageText(ctx.chat.id, msg.message_id, v.text, { parse_mode: 'HTML', reply_markup: v.kb });
+});
+
+bot.callbackQuery('c:refresh', async (ctx) => {
+  await ctx.answerCallbackQuery('Refresh...');
+  await showClaim(ctx, true);
+});
+
+bot.callbackQuery(/^c:claim:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  const w = store.get(ctx.match[1]);
+  if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
+  await ctx.answerCallbackQuery('Claiming...');
+  try {
+    const hash = await sendTx(w, { address: PONS.feeEscrow, abi: escrowAbi, functionName: 'claim' });
+    await ctx.reply(`✅ Fee masuk ke <b>${esc(w.name)}</b>. ${txLink(hash)}`, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+  } catch (e) {
+    await ctx.reply(`❌ Claim gagal: ${esc(explainError(e))}`, { parse_mode: 'HTML' });
+  }
+  await showClaim(ctx, true);
+});
+
+bot.callbackQuery(/^c:sweep:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
+  const curve = getAddress(ctx.match[1]);
+  const l = loadLaunches().find((x) => x.curve.toLowerCase() === curve.toLowerCase());
+  const w = (l && store.get(l.wallet)) || store.getActive();
+  if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
+  await ctx.answerCallbackQuery('Sweeping...');
+  try {
+    const hash = await sendTx(w, { address: curve, abi: curveAbi, functionName: 'sweepFees', args: [0n] });
+    await ctx.reply(`🧹 Sweep $${esc(l?.symbol || '')} beres, fee udah masuk escrow. Tinggal tap Claim. ${txLink(hash)}`, {
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+    });
+  } catch (e) {
+    await ctx.reply(
+      `❌ Sweep gagal: ${esc(explainError(e))}\nKalau token ini pakai buyback, sweep-nya cuma bisa lewat operator Pons (otomatis, ada jeda waktu).`,
+      { parse_mode: 'HTML' },
+    );
+  }
+  await showClaim(ctx, true);
+});
+
 bot.command('cancel', (ctx) => {
   sessions.delete(ctx.chat.id);
   pendingImport.delete(ctx.chat.id);
@@ -586,6 +713,13 @@ bot.callbackQuery('launch:go', async (ctx) => {
   try {
     const r = await doLaunch(s.data);
     sessions.delete(ctx.chat.id);
+    if (r.token && r.curve) {
+      try {
+        saveLaunch({ token: r.token, curve: r.curve, symbol: s.data.symbol, wallet: s.data.wallet, tx: r.hash, at: Date.now() });
+      } catch (e) {
+        console.warn('Gagal simpan launch:', e.message);
+      }
+    }
     const lines = [
       `✅ <b>$${esc(s.data.symbol)} live di Pons V2!</b>`,
       '',

@@ -12,6 +12,7 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 - Tombol buyback ON/OFF sebelum konfirmasi
 - Fee launch, launch config, dan economics dibaca langsung dari kontrak. Transaksi disimulasi dulu, jadi kalau bakal gagal, bot kasih tau alasannya tanpa buang gas
 - **Multi-wallet:** `/wallets` buat lihat semua wallet (saldo + status izin Pons) dan pilih yang aktif. `/newwallet nama` bikin wallet baru, `/importwallet nama` import private key (pesannya langsung dihapus bot), `/renamewallet` ganti nama. Tombol 🔑 nampilin private key buat backup (kehapus sendiri setelah 60 detik), tombol 🗑 buat hapus wallet
+- **`/claim`**: lihat creator fee yang siap di-claim di escrow Pons buat tiap wallet, terus claim pakai 1 tap. Fee yang masih nyangkut di curve token (sebelum graduate) bisa di-sweep pakai tombol 🧹
 - Di layar konfirmasi launch ada tombol **👛 Ganti wallet** buat milih wallet yang dipakai launch itu
 
 ## Setup

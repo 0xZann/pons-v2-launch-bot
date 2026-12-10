@@ -164,3 +164,16 @@ export const launchAndBuy = {
 };
 
 export const routerAbi = [launchAndBuy, ...errors];
+
+// Creator fees are credited to the fee escrow after a sweep; creators claim from there.
+// Source: docs.ponsfamily.com/developers/fees-and-claims
+export const escrowAbi = [
+  { type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ name: 'recipient', type: 'address' }], outputs: [{ type: 'uint256' }] },
+  { type: 'function', name: 'claim', stateMutability: 'nonpayable', inputs: [], outputs: [] },
+];
+
+export const curveAbi = [
+  { type: 'function', name: 'quoteFeeBalance', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
+  { type: 'function', name: 'creatorTaxBalance', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
+  { type: 'function', name: 'sweepFees', stateMutability: 'nonpayable', inputs: [{ name: 'minBuybackTokensOut', type: 'uint256' }], outputs: [] },
+];
