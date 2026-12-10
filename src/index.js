@@ -443,21 +443,32 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-bot.command('start', (ctx) =>
-  ctx.reply(
-    [
-      '<b>Pons V2 Launcher</b> · Robinhood Chain',
-      '',
-      '/launch — launch token baru',
-      '/wallets — daftar wallet, pilih wallet aktif',
-      '/claim — cek & claim creator fee',
-      '/newwallet nama — bikin wallet baru',
-      '/importwallet nama — import private key',
-      '/cancel — batalin proses launch',
-    ].join('\n'),
-    { parse_mode: 'HTML' },
-  ),
-);
+function menuKeyboard() {
+  return new InlineKeyboard()
+    .text('🚀 Launch token', 'm:launch')
+    .row()
+    .text('👛 Wallet', 'm:wallets')
+    .text('💸 Claim fee', 'm:claim')
+    .row()
+    .text('➕ Wallet baru', 'm:new')
+    .text('📥 Import wallet', 'm:import')
+    .row()
+    .text('📌 Track token lama', 'm:track');
+}
+
+async function startCmd(ctx) {
+  const w = store.getActive();
+  const lines = [
+    '<b>Pons V2 Launcher</b> · Robinhood Chain',
+    '',
+    w ? `Wallet aktif: <b>${esc(w.name)}</b> <code>${short(w.address)}</code>` : 'Belum ada wallet. Tap ➕ Wallet baru dulu.',
+    '',
+    'Pilih menu di bawah, atau buka tombol <b>Menu</b> di samping kolom chat.',
+  ];
+  return ctx.reply(lines.join('\n'), { parse_mode: 'HTML', reply_markup: menuKeyboard() });
+}
+
+bot.command(['start', 'menu'], startCmd);
 
 // ---------- wallet management ----------
 const pendingImport = new Map(); // chatId -> name
@@ -669,11 +680,13 @@ async function sendTx(w, params) {
   return hash;
 }
 
-bot.command('claim', async (ctx) => {
+async function claimCmd(ctx) {
   const msg = await ctx.reply('⏳ Ngecek fee...');
   const v = await claimView();
   await ctx.api.editMessageText(ctx.chat.id, msg.message_id, v.text, { parse_mode: 'HTML', reply_markup: v.kb });
-});
+}
+
+bot.command('claim', (ctx) => claimCmd(ctx));
 
 bot.callbackQuery('c:refresh', async (ctx) => {
   await ctx.answerCallbackQuery('Refresh...');
@@ -721,13 +734,135 @@ bot.callbackQuery(/^c:sweep:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   await showClaim(ctx, true);
 });
 
+// ---------- track tokens launched before the bot recorded them ----------
+const pendingTrack = new Set();
+
+function findAddressByKey(obj, re, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 5) return null;
+  for (const [k, v] of Object.entries(obj)) {
+    if (re.test(k) && typeof v === 'string' && isAddress(v)) return getAddress(v);
+  }
+  for (const v of Object.values(obj)) {
+    const hit = findAddressByKey(v, re, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function findLaunch(token) {
+  // 1) Pons public API
+  try {
+    const res = await fetch(`https://www.ponsfamily.com/api/pons-token/${token}`);
+    if (res.ok) {
+      const j = await res.json();
+      const curve = findAddressByKey(j, /curve/i);
+      if (curve) return { curve, pair: findAddressByKey(j, /^(pair|quote)/i), deployer: findAddressByKey(j, /(creator|deployer)/i) };
+    }
+  } catch {
+    /* fall through */
+  }
+  // 2) TokenLaunched event, scanning back from the latest block
+  const latest = await pub.getBlockNumber();
+  const step = 250_000n;
+  for (let i = 0n; i < 40n; i++) {
+    const toBlock = latest - i * step;
+    if (toBlock <= 0n) break;
+    const fromBlock = toBlock > step ? toBlock - step + 1n : 0n;
+    try {
+      const logs = await pub.getContractEvents({
+        address: PONS.factory,
+        abi: factoryAbi,
+        eventName: 'TokenLaunched',
+        args: { token },
+        fromBlock,
+        toBlock,
+      });
+      if (logs.length) {
+        const a = logs[0].args;
+        return { curve: a.curve, pair: a.pairToken, deployer: a.deployer };
+      }
+    } catch {
+      /* RPC range limit — keep going */
+    }
+  }
+  return null;
+}
+
+async function trackToken(ctx, tokenInput, curveInput) {
+  if (!isAddress(tokenInput || '')) return ctx.reply('⚠️ CA token nggak valid.');
+  const token = getAddress(tokenInput);
+  if (loadLaunches().some((l) => l.token.toLowerCase() === token.toLowerCase())) {
+    return ctx.reply('Token ini udah ke-track. Cek /claim.');
+  }
+  const status = await ctx.reply('🔎 Nyari curve token ini...');
+  let info = curveInput && isAddress(curveInput) ? { curve: getAddress(curveInput) } : await findLaunch(token);
+  if (!info?.curve) {
+    return ctx.api.editMessageText(
+      ctx.chat.id,
+      status.message_id,
+      'Curve-nya nggak ketemu otomatis. Kirim ulang pakai format:\n/track CA_TOKEN CA_CURVE\n(CA curve ada di pesan sukses launch atau di explorer).',
+    );
+  }
+  let pair = ETH_PAIR;
+  if (info.pair && info.pair !== zeroAddress) pair = await resolvePair(info.pair).catch(() => ETH_PAIR);
+  const symbol = await pub.readContract({ address: token, abi: erc20Abi, functionName: 'symbol' }).catch(() => short(token));
+  const wallet = info.deployer && store.get(info.deployer) ? info.deployer : store.getActive()?.address;
+  saveLaunch({ token, curve: info.curve, symbol, wallet, pair, tracked: true, at: Date.now() });
+  return ctx.api.editMessageText(
+    ctx.chat.id,
+    status.message_id,
+    `📌 $${esc(symbol)} ke-track.\nCurve: <code>${info.curve}</code>\nPair: ${esc(pair.symbol)}\n\nSekarang tombol 🧹 Sweep-nya bakal muncul di /claim kalau ada fee nyangkut.`,
+    { parse_mode: 'HTML' },
+  );
+}
+
+bot.command('track', async (ctx) => {
+  const [token, curve] = (ctx.match || '').trim().split(/\s+/);
+  if (!token) {
+    pendingTrack.add(ctx.chat.id);
+    return ctx.reply('Paste CA token yang mau di-track (boleh tambah CA curve di belakangnya, pisah spasi).');
+  }
+  return trackToken(ctx, token, curve);
+});
+
+// ---------- menu buttons ----------
+bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  switch (ctx.match[1]) {
+    case 'launch':
+      return launchCmd(ctx);
+    case 'wallets':
+      return showWallets(ctx);
+    case 'claim':
+      return claimCmd(ctx);
+    case 'new': {
+      const w = store.generate();
+      return ctx.reply(
+        `✅ Wallet baru: <b>${esc(w.name)}</b>\n<code>${w.address}</code>\n\nIsi ETH (Robinhood Chain) ke address ini. Backup private key pakai tombol 🔑 di 👛 Wallet. Ganti nama: /renamewallet nama`,
+        { parse_mode: 'HTML' },
+      );
+    }
+    case 'import':
+      pendingImport.set(ctx.chat.id, undefined);
+      return ctx.reply('Kirim private key-nya sekarang. Pesannya bakal langsung gua hapus. Ketik /cancel buat batal.');
+    case 'track':
+      pendingTrack.add(ctx.chat.id);
+      return ctx.reply('Paste CA token yang mau di-track (boleh tambah CA curve di belakangnya, pisah spasi).');
+    default:
+      return startCmd(ctx);
+  }
+});
+
 bot.command('cancel', (ctx) => {
   sessions.delete(ctx.chat.id);
   pendingImport.delete(ctx.chat.id);
+  pendingTrack.delete(ctx.chat.id);
   return ctx.reply('Dibatalin.');
 });
 
-bot.command('launch', async (ctx) => {
+bot.command('launch', (ctx) => launchCmd(ctx));
+
+async function launchCmd(ctx) {
   const w = store.getActive();
   if (!w) return ctx.reply('Belum ada wallet. Bikin dulu pakai /newwallet atau /importwallet.');
   const can = await checkCanLaunch(w.address);
@@ -737,7 +872,7 @@ bot.command('launch', async (ctx) => {
   const s = { step: 0, data: { wallet: w.address, pair: ETH_PAIR, buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
   sessions.set(ctx.chat.id, s);
   await askStep(ctx, s);
-});
+}
 
 bot.on(['message:text', 'message:photo'], async (ctx) => {
   if (pendingImport.has(ctx.chat.id) && ctx.message.text && !ctx.message.text.startsWith('/')) {
@@ -750,6 +885,11 @@ bot.on(['message:text', 'message:photo'], async (ctx) => {
     } catch (e) {
       return ctx.reply(`⚠️ ${e.message}`);
     }
+  }
+  if (pendingTrack.has(ctx.chat.id) && ctx.message.text && !ctx.message.text.startsWith('/')) {
+    pendingTrack.delete(ctx.chat.id);
+    const [token, curve] = ctx.message.text.trim().split(/\s+/);
+    return trackToken(ctx, token, curve);
   }
   const s = sessions.get(ctx.chat.id);
   if (!s || s.step >= STEPS.length) return;
@@ -893,7 +1033,25 @@ process.on('uncaughtException', (e) => console.error('Uncaught exception:', e));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+async function setCommandMenu() {
+  await bot.api
+    .setMyCommands([
+      { command: 'menu', description: 'Buka menu utama' },
+      { command: 'launch', description: 'Launch token baru' },
+      { command: 'wallets', description: 'Daftar wallet & pilih wallet aktif' },
+      { command: 'claim', description: 'Cek & claim creator fee' },
+      { command: 'track', description: 'Daftarin token lama buat sweep' },
+      { command: 'newwallet', description: 'Bikin wallet baru' },
+      { command: 'importwallet', description: 'Import private key' },
+      { command: 'renamewallet', description: 'Ganti nama wallet aktif' },
+      { command: 'cancel', description: 'Batalin proses' },
+    ])
+    .catch((e) => console.warn('setMyCommands gagal:', e.message));
+  await bot.api.setChatMenuButton({ menu_button: { type: 'commands' } }).catch(() => {});
+}
+
 async function startBot() {
+  await setCommandMenu();
   for (let attempt = 1; ; attempt++) {
     try {
       await bot.start({

@@ -5,6 +5,9 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 
 ## Fitur
 
+- **Menu:** `/start` atau `/menu` nampilin tombol (Launch, Wallet, Claim, Wallet baru, Import, Track). Semua perintah juga ada di tombol **Menu** di samping kolom chat Telegram
+- `/track CA [CA_curve]`: daftarin token yang di-launch sebelum fitur claim ada, biar tombol Sweep-nya muncul di `/claim`
+
 - `/launch`: wizard 11 langkah (nama, ticker, logo, deskripsi, X, Telegram, website, creator tax, **pair**, dev buy, wallet bebas snipe tax)
 - **Pilihan pair:** tombol cepat ETH / USDG / PONS, atau paste CA token pair lain. Bot ngecek on-chain apakah pair itu di-approve Pons. Untuk pair ERC-20, dev buy otomatis approve token dulu; fee launch tetap dibayar pakai ETH
 - Logo bisa berupa link gambar, atau foto langsung kalau `PINATA_JWT` diisi (otomatis upload ke IPFS)
