@@ -5,7 +5,8 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 
 ## Fitur
 
-- `/launch`: wizard 10 langkah (nama, ticker, logo, deskripsi, X, Telegram, website, creator tax, dev buy, wallet bebas snipe tax)
+- `/launch`: wizard 11 langkah (nama, ticker, logo, deskripsi, X, Telegram, website, creator tax, **pair**, dev buy, wallet bebas snipe tax)
+- **Pilihan pair:** tombol cepat ETH / USDG / PONS, atau paste CA token pair lain. Bot ngecek on-chain apakah pair itu di-approve Pons. Untuk pair ERC-20, dev buy otomatis approve token dulu; fee launch tetap dibayar pakai ETH
 - Logo bisa berupa link gambar, atau foto langsung kalau `PINATA_JWT` diisi (otomatis upload ke IPFS)
 - Dev buy di transaksi yang sama (router `launchAndBuy`), jadi wallet dev otomatis bebas snipe tax
 - Sampai 31 wallet bundle bebas snipe tax
@@ -33,7 +34,7 @@ Pakai VPS, Railway, Render (Background Worker), atau Fly.io. Start command: `npm
 ## Catatan penting
 
 - **Whitelist:** factory Pons punya gate `canLaunch(address)`. Kalau public launch lagi ditutup, wallet bot harus di-whitelist dulu sama tim Pons. Cek pakai `/wallet`.
-- Pair saat ini ETH saja.
+- Creator fee dibayar dalam aset pair. `/claim` nampilin dan nge-claim saldo ETH maupun token pair (USDG, PONS, dll).
 - Kontrak yang dipakai:
   - Factory `0x7eD598BcEf8bd9Edd8C97A195C6d13f40801EC7e`
   - Router `0xe33E9E479dF8802cb0866d5d05258bEc4cF62948`

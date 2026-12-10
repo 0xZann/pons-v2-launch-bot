@@ -13,10 +13,13 @@ import {
   parseEther,
   toFunctionSelector,
   zeroAddress,
+  erc20Abi,
+  formatUnits,
+  parseUnits,
   BaseError,
   ContractFunctionRevertedError,
 } from 'viem';
-import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, escrowAbi, curveAbi } from './abi.js';
+import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, escrowAbi, curveAbi, pairAbi, escrowTokenAbi, PRESET_PAIRS } from './abi.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWalletStore } from './wallets.js';
@@ -156,13 +159,47 @@ async function uploadToPinata(fileUrl, filename) {
   );
 }
 
+// ---------- pair assets ----------
+const ETH_PAIR = { address: zeroAddress, symbol: 'ETH', decimals: 18 };
+const pairCache = new Map();
+
+async function resolvePair(input) {
+  const t = input.trim();
+  const preset = PRESET_PAIRS.find((p) => p.symbol.toLowerCase() === t.replace(/^\$/, '').toLowerCase());
+  const address = preset ? getAddress(preset.address) : isAddress(t) ? getAddress(t) : null;
+  if (!address) throw new Error('Ketik ETH / USDG / PONS atau paste CA token pair-nya.');
+  if (address === zeroAddress) return ETH_PAIR;
+  if (pairCache.has(address)) return pairCache.get(address);
+
+  const approved = await pub
+    .readContract({ address: PONS.factory, abi: pairAbi, functionName: 'approvedPairTokens', args: [address] })
+    .catch(() => false);
+  if (!approved) throw new Error('Token ini belum di-approve Pons sebagai pair.');
+  const [phantomQuote, graduationThreshold, decimals] = await pub.readContract({
+    address: PONS.factory,
+    abi: pairAbi,
+    functionName: 'pairTokenEconomics',
+    args: [address],
+  });
+  if (!phantomQuote || !graduationThreshold) throw new Error('Pair ini belum aktif di Pons (economics kosong).');
+  const symbol = await pub.readContract({ address, abi: erc20Abi, functionName: 'symbol' }).catch(() => preset?.symbol || short(address));
+  const pair = { address, symbol, decimals: Number(decimals) };
+  pairCache.set(address, pair);
+  return pair;
+}
+
+const fmtUnits = (v, dec = 18) => {
+  const n = Number(formatUnits(v, dec));
+  return n === 0 ? '0' : n < 0.000001 ? '<0.000001' : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+};
+
 // ---------- launch wizard ----------
 const SKIP = new Set(['skip', '-', 'no', 'none']);
 
 const STEPS = [
   {
     key: 'name',
-    ask: '1/10 · <b>Nama token</b>? (maks 64 byte)',
+    ask: '<b>Nama token</b>? (maks 64 byte)',
     parse: (t) => {
       if (!t || bytes(t) > 64) throw new Error('Nama wajib diisi, maks 64 byte.');
       return t;
@@ -170,7 +207,7 @@ const STEPS = [
   },
   {
     key: 'symbol',
-    ask: '2/10 · <b>Ticker</b>? (tanpa $, maks 16 byte)',
+    ask: '<b>Ticker</b>? (tanpa $, maks 16 byte)',
     parse: (t) => {
       const s = t.replace(/^\$/, '').toUpperCase();
       if (!s || bytes(s) > 16) throw new Error('Ticker wajib diisi, maks 16 byte.');
@@ -181,8 +218,8 @@ const STEPS = [
     key: 'logo',
     ask: () =>
       PINATA_JWT
-        ? '3/10 · Kirim <b>foto logo</b> (atau link gambar https://...).'
-        : '3/10 · Kirim <b>link gambar logo</b> (https://..., maks 512 byte).',
+        ? 'Kirim <b>foto logo</b> (atau link gambar https://...).'
+        : 'Kirim <b>link gambar logo</b> (https://..., maks 512 byte).',
     photo: true,
     parse: (t) => {
       if (!/^(https?:\/\/|ipfs:\/\/)/i.test(t) || bytes(t) > 512) throw new Error('Kirim link gambar yang valid (https:// atau ipfs://).');
@@ -191,19 +228,19 @@ const STEPS = [
   },
   {
     key: 'description',
-    ask: '4/10 · <b>Deskripsi</b>? (ketik skip kalau kosong)',
+    ask: '<b>Deskripsi</b>? (ketik skip kalau kosong)',
     optional: true,
     parse: (t) => {
       if (bytes(t) > 2048) throw new Error('Deskripsi maks 2048 byte.');
       return t;
     },
   },
-  { key: 'twitter', ask: '5/10 · Link <b>X/Twitter</b>? (skip kalau nggak ada)', optional: true, parse: social },
-  { key: 'telegram', ask: '6/10 · Link <b>Telegram</b>? (skip kalau nggak ada)', optional: true, parse: social },
-  { key: 'website', ask: '7/10 · Link <b>Website</b>? (skip kalau nggak ada)', optional: true, parse: social },
+  { key: 'twitter', ask: 'Link <b>X/Twitter</b>? (skip kalau nggak ada)', optional: true, parse: social },
+  { key: 'telegram', ask: 'Link <b>Telegram</b>? (skip kalau nggak ada)', optional: true, parse: social },
+  { key: 'website', ask: 'Link <b>Website</b>? (skip kalau nggak ada)', optional: true, parse: social },
   {
     key: 'tax',
-    ask: '8/10 · <b>Creator tax</b> per trade dalam persen (0–10). Contoh: 0, 1, 2.5',
+    ask: '<b>Creator tax</b> per trade dalam persen (0–10). Contoh: 0, 1, 2.5',
     parse: (t) => {
       const n = Number(t.replace('%', '').replace(',', '.'));
       if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error('Isi angka 0 sampai 10.');
@@ -211,17 +248,27 @@ const STEPS = [
     },
   },
   {
+    key: 'pair',
+    ask: '<b>Pair</b> token-nya pakai apa? Tap tombol di bawah, atau paste CA token pair lain.\nCreator fee nanti dibayar dalam aset pair ini.',
+    keyboard: () => {
+      const kb = new InlineKeyboard();
+      PRESET_PAIRS.forEach((p) => kb.text(p.symbol, `pair:${p.symbol}`));
+      return kb;
+    },
+    parse: (t) => resolvePair(t),
+  },
+  {
     key: 'buyWei',
-    ask: '9/10 · <b>Dev buy</b> berapa ETH? (0 kalau nggak beli). Contoh: 0.05',
-    parse: (t) => {
+    ask: (d) => `<b>Dev buy</b> berapa ${esc(d.pair.symbol)}? (0 kalau nggak beli). Contoh: ${d.pair.symbol === 'ETH' ? '0.05' : '100'}`,
+    parse: (t, d) => {
       const v = t.replace(',', '.');
-      if (!/^\d*\.?\d+$/.test(v)) throw new Error('Isi angka ETH, contoh 0.05');
-      return parseEther(v);
+      if (!/^\d*\.?\d+$/.test(v)) throw new Error(`Isi angka ${d.pair.symbol}, contoh 0.05`);
+      return parseUnits(v, d.pair.decimals);
     },
   },
   {
     key: 'exempt',
-    ask: '10/10 · Wallet yang <b>bebas snipe tax</b> (bundle), pisahkan pakai spasi/koma, maks 31. Ketik skip kalau nggak ada.',
+    ask: 'Wallet yang <b>bebas snipe tax</b> (bundle), pisahkan pakai spasi/koma, maks 31. Ketik skip kalau nggak ada.',
     optional: true,
     parse: (t) => {
       const list = t.split(/[\s,]+/).filter(Boolean);
@@ -242,8 +289,19 @@ const sessions = new Map(); // chatId -> { step, data, busy }
 
 function askStep(ctx, s) {
   const step = STEPS[s.step];
-  const text = typeof step.ask === 'function' ? step.ask() : step.ask;
-  return ctx.reply(text, { parse_mode: 'HTML' });
+  const body = typeof step.ask === 'function' ? step.ask(s.data) : step.ask;
+  const text = `${s.step + 1}/${STEPS.length} · ${body}`;
+  return ctx.reply(text, { parse_mode: 'HTML', reply_markup: step.keyboard ? step.keyboard(s.data) : undefined });
+}
+
+async function advance(ctx, s) {
+  s.step += 1;
+  if (s.step < STEPS.length) return askStep(ctx, s);
+  return ctx.reply(summary(s.data), {
+    parse_mode: 'HTML',
+    reply_markup: confirmKeyboard(s.data),
+    link_preview_options: { is_disabled: true },
+  });
 }
 
 function summary(d) {
@@ -261,12 +319,13 @@ function summary(d) {
     `Website: ${esc(d.website) || '-'}`,
     `Creator tax: ${tax}%`,
     `Buyback: ${d.buyback ? 'ON' : 'OFF'}`,
-    `Dev buy: ${formatEther(d.buyWei)} ETH`,
+    `Pair: <b>${esc(d.pair.symbol)}</b>${d.pair.address === zeroAddress ? '' : ` <code>${short(d.pair.address)}</code>`}`,
+    `Dev buy: ${fmtUnits(d.buyWei, d.pair.decimals)} ${esc(d.pair.symbol)}`,
     `Bebas snipe tax: ${d.exempt.length} wallet`,
     `Wallet launch: <b>${esc(w?.name || '-')}</b> <code>${w ? short(w.address) : '-'}</code>`,
     `Fee ke: <code>${w ? feeRecipientFor(w.address) : '-'}</code>`,
     '',
-    'Pair: ETH · Launch fee dibaca langsung dari kontrak.',
+    'Launch fee (ETH) dibaca langsung dari kontrak.',
   ].join('\n');
 }
 
@@ -292,7 +351,7 @@ async function doLaunch(d) {
     address: PONS.factory,
     abi: factoryAbi,
     functionName: 'previewLaunchEconomics',
-    args: [configId, zeroAddress],
+    args: [configId, d.pair.address],
   });
 
   const params = {
@@ -308,7 +367,25 @@ async function doLaunch(d) {
     salt: `0x${randomBytes(32).toString('hex')}`,
   };
 
+  const isEth = d.pair.address === zeroAddress;
   let request;
+  if (d.buyWei > 0n && !isEth) {
+    // ERC-20 pair: router pulls quoteIn, so check balance and approve first
+    const bal = await pub.readContract({ address: d.pair.address, abi: erc20Abi, functionName: 'balanceOf', args: [account.address] });
+    if (bal < d.buyWei) throw new Error(`Saldo ${d.pair.symbol} kurang (punya ${fmtUnits(bal, d.pair.decimals)}).`);
+    const allowance = await pub.readContract({ address: d.pair.address, abi: erc20Abi, functionName: 'allowance', args: [account.address, PONS.router] });
+    if (allowance < d.buyWei) {
+      const { request: approveReq } = await pub.simulateContract({
+        account,
+        address: d.pair.address,
+        abi: erc20Abi,
+        functionName: 'approve',
+        args: [PONS.router, d.buyWei],
+      });
+      const ah = await wallet.writeContract(approveReq);
+      await pub.waitForTransactionReceipt({ hash: ah });
+    }
+  }
   if (d.buyWei > 0n) {
     // Launch + dev buy in one tx. The recipient is exempt from snipe tax automatically.
     ({ request } = await pub.simulateContract({
@@ -316,8 +393,8 @@ async function doLaunch(d) {
       address: PONS.router,
       abi: routerAbi,
       functionName: 'launchAndBuy',
-      args: [params, configId, zeroAddress, d.buyWei, 0n, account.address, d.exempt],
-      value: fee + d.buyWei,
+      args: [params, configId, d.pair.address, d.buyWei, 0n, account.address, d.exempt],
+      value: isEth ? fee + d.buyWei : fee,
     }));
   } else {
     ({ request } = await pub.simulateContract({
@@ -325,7 +402,7 @@ async function doLaunch(d) {
       address: PONS.factory,
       abi: factoryAbi,
       functionName: 'launchToken',
-      args: [params, configId, zeroAddress, d.exempt],
+      args: [params, configId, d.pair.address, d.exempt],
       value: fee,
     }));
   }
@@ -497,27 +574,60 @@ bot.callbackQuery('w:delno', async (ctx) => {
 
 
 // ---------- creator fee claim ----------
-const fmt = (wei) => {
-  const n = Number(formatEther(wei));
-  return n === 0 ? '0' : n < 0.000001 ? '<0.000001' : n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
-};
+const claimTargets = new Map(); // id -> { wallet, token|null, symbol }
+let claimSeq = 0;
+
+function pairsToCheck() {
+  const map = new Map();
+  for (const p of PRESET_PAIRS) {
+    if (p.address !== zeroAddress) map.set(getAddress(p.address), { address: getAddress(p.address), symbol: p.symbol, decimals: null });
+  }
+  for (const l of loadLaunches()) {
+    if (l.pair && l.pair.address !== zeroAddress) map.set(getAddress(l.pair.address), { ...l.pair });
+  }
+  return [...map.values()];
+}
 
 async function claimView() {
   const wallets = store.list();
   if (!wallets.length) return { text: 'Belum ada wallet.', kb: undefined };
   const kb = new InlineKeyboard();
   const lines = ['<b>Creator fee</b>', ''];
+  claimTargets.clear();
 
   if (fixedFeeRecipient && !store.get(fixedFeeRecipient)) {
     lines.push(`⚠️ FEE_RECIPIENT diset ke <code>${short(fixedFeeRecipient)}</code> (bukan wallet bot), jadi fee token baru harus di-claim dari wallet itu.`, '');
   }
 
+  const pairs = pairsToCheck();
+  for (const p of pairs) {
+    if (p.decimals == null) {
+      p.decimals = Number(await pub.readContract({ address: p.address, abi: erc20Abi, functionName: 'decimals' }).catch(() => 18));
+    }
+  }
+
   for (const w of wallets) {
-    const bal = await pub
+    const ethBal = await pub
       .readContract({ address: PONS.feeEscrow, abi: escrowAbi, functionName: 'balanceOf', args: [w.address] })
       .catch(() => null);
-    lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: <b>${bal === null ? '?' : fmt(bal)} ETH</b>`);
-    if (bal && bal > 0n) kb.text(`💸 Claim ${fmt(bal)} ETH · ${w.name}`.slice(0, 60), `c:claim:${w.address}`).row();
+    const parts = [`${ethBal === null ? '?' : fmtUnits(ethBal)} ETH`];
+    if (ethBal && ethBal > 0n) {
+      const id = String(++claimSeq);
+      claimTargets.set(id, { wallet: w.address, token: null, symbol: 'ETH' });
+      kb.text(`💸 ${fmtUnits(ethBal)} ETH · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
+    }
+    for (const p of pairs) {
+      const bal = await pub
+        .readContract({ address: PONS.feeEscrow, abi: escrowTokenAbi, functionName: 'balanceOfToken', args: [w.address, p.address] })
+        .catch(() => 0n);
+      if (bal > 0n) {
+        parts.push(`${fmtUnits(bal, p.decimals)} ${esc(p.symbol)}`);
+        const id = String(++claimSeq);
+        claimTargets.set(id, { wallet: w.address, token: p.address, symbol: p.symbol });
+        kb.text(`💸 ${fmtUnits(bal, p.decimals)} ${p.symbol} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
+      }
+    }
+    lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: <b>${parts.join(' + ')}</b>`);
   }
 
   const launches = loadLaunches().slice(-15);
@@ -532,7 +642,8 @@ async function claimView() {
   if (pending.length) {
     lines.push('', '<b>Fee nyangkut di curve</b> (perlu di-sweep dulu ke escrow):');
     for (const p of pending) {
-      lines.push(`$${esc(p.symbol)}: ${fmt(p.total)} ETH (total, belum dipotong bagian protokol)`);
+      const pr = p.pair || ETH_PAIR;
+      lines.push(`$${esc(p.symbol)}: ${fmtUnits(p.total, pr.decimals)} ${esc(pr.symbol)} (total, belum dipotong bagian protokol)`);
       kb.text(`🧹 Sweep $${p.symbol}`.slice(0, 60), `c:sweep:${p.curve}`).row();
     }
   }
@@ -569,13 +680,20 @@ bot.callbackQuery('c:refresh', async (ctx) => {
   await showClaim(ctx, true);
 });
 
-bot.callbackQuery(/^c:claim:(0x[0-9a-fA-F]{40})$/, async (ctx) => {
-  const w = store.get(ctx.match[1]);
+bot.callbackQuery(/^c:ct:(\d+)$/, async (ctx) => {
+  const t = claimTargets.get(ctx.match[1]);
+  if (!t) return ctx.answerCallbackQuery('Data kedaluwarsa, tap Refresh.');
+  const w = store.get(t.wallet);
   if (!w) return ctx.answerCallbackQuery('Wallet nggak ada.');
   await ctx.answerCallbackQuery('Claiming...');
   try {
-    const hash = await sendTx(w, { address: PONS.feeEscrow, abi: escrowAbi, functionName: 'claim' });
-    await ctx.reply(`✅ Fee masuk ke <b>${esc(w.name)}</b>. ${txLink(hash)}`, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+    const hash = t.token
+      ? await sendTx(w, { address: PONS.feeEscrow, abi: escrowTokenAbi, functionName: 'claimToken', args: [t.token] })
+      : await sendTx(w, { address: PONS.feeEscrow, abi: escrowAbi, functionName: 'claim' });
+    await ctx.reply(`✅ Fee ${esc(t.symbol)} masuk ke <b>${esc(w.name)}</b>. ${txLink(hash)}`, {
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+    });
   } catch (e) {
     await ctx.reply(`❌ Claim gagal: ${esc(explainError(e))}`, { parse_mode: 'HTML' });
   }
@@ -616,7 +734,7 @@ bot.command('launch', async (ctx) => {
   if (can === false) {
     await ctx.reply(`⚠️ Wallet aktif (${w.name}) belum boleh launch di Pons (canLaunch = false). Lu masih bisa ganti wallet di langkah terakhir.`);
   }
-  const s = { step: 0, data: { wallet: w.address, buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
+  const s = { step: 0, data: { wallet: w.address, pair: ETH_PAIR, buyback: false, description: '', twitter: '', telegram: '', website: '', exempt: [] } };
   sessions.set(ctx.chat.id, s);
   await askStep(ctx, s);
 });
@@ -651,20 +769,28 @@ bot.on(['message:text', 'message:photo'], async (ctx) => {
       if (step.optional && SKIP.has(text.toLowerCase())) {
         // keep default
       } else {
-        s.data[step.key] = step.parse(text);
+        if (step.key === 'pair') await ctx.reply('⏳ Ngecek pair di Pons...');
+        s.data[step.key] = await step.parse(text, s.data);
       }
     }
   } catch (e) {
     return ctx.reply(`⚠️ ${e.message}`);
   }
+  return advance(ctx, s);
+});
 
-  s.step += 1;
-  if (s.step < STEPS.length) return askStep(ctx, s);
-  return ctx.reply(summary(s.data), {
-    parse_mode: 'HTML',
-    reply_markup: confirmKeyboard(s.data),
-    link_preview_options: { is_disabled: true },
-  });
+bot.callbackQuery(/^pair:(\w+)$/, async (ctx) => {
+  const s = sessions.get(ctx.chat.id);
+  if (!s || STEPS[s.step]?.key !== 'pair') return ctx.answerCallbackQuery('Bukan di langkah pair.');
+  await ctx.answerCallbackQuery('Ngecek pair...');
+  try {
+    s.data.pair = await resolvePair(ctx.match[1]);
+  } catch (e) {
+    return ctx.reply(`⚠️ ${e.message}`);
+  }
+  await ctx.editMessageReplyMarkup().catch(() => {});
+  await ctx.reply(`Pair: <b>${esc(s.data.pair.symbol)}</b> ✅`, { parse_mode: 'HTML' });
+  return advance(ctx, s);
 });
 
 bot.callbackQuery('launch:buyback', async (ctx) => {
@@ -715,7 +841,7 @@ bot.callbackQuery('launch:go', async (ctx) => {
     sessions.delete(ctx.chat.id);
     if (r.token && r.curve) {
       try {
-        saveLaunch({ token: r.token, curve: r.curve, symbol: s.data.symbol, wallet: s.data.wallet, tx: r.hash, at: Date.now() });
+        saveLaunch({ token: r.token, curve: r.curve, symbol: s.data.symbol, wallet: s.data.wallet, pair: s.data.pair, tx: r.hash, at: Date.now() });
       } catch (e) {
         console.warn('Gagal simpan launch:', e.message);
       }

@@ -177,3 +177,30 @@ export const curveAbi = [
   { type: 'function', name: 'creatorTaxBalance', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
   { type: 'function', name: 'sweepFees', stateMutability: 'nonpayable', inputs: [{ name: 'minBuybackTokensOut', type: 'uint256' }], outputs: [] },
 ];
+
+export const pairAbi = [
+  { type: 'function', name: 'approvedPairTokens', stateMutability: 'view', inputs: [{ name: 'pairToken', type: 'address' }], outputs: [{ type: 'bool' }] },
+  {
+    type: 'function',
+    name: 'pairTokenEconomics',
+    stateMutability: 'view',
+    inputs: [{ name: 'pairToken', type: 'address' }],
+    outputs: [
+      { name: 'phantomQuote', type: 'uint256' },
+      { name: 'graduationThreshold', type: 'uint256' },
+      { name: 'decimals', type: 'uint8' },
+    ],
+  },
+];
+
+export const escrowTokenAbi = [
+  { type: 'function', name: 'balanceOfToken', stateMutability: 'view', inputs: [{ name: 'recipient', type: 'address' }, { name: 'token', type: 'address' }], outputs: [{ type: 'uint256' }] },
+  { type: 'function', name: 'claimToken', stateMutability: 'nonpayable', inputs: [{ name: 'token', type: 'address' }], outputs: [] },
+];
+
+// Quick-pick pairs. Each one is still checked on-chain (approvedPairTokens) before use.
+export const PRESET_PAIRS = [
+  { symbol: 'ETH', address: '0x0000000000000000000000000000000000000000' },
+  { symbol: 'USDG', address: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168' },
+  { symbol: 'PONS', address: '0x39dBED3a2bd333467115dE45665cC57F813C4571' },
+];
