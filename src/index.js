@@ -53,7 +53,7 @@ const robinhood = defineChain({
   blockExplorers: { default: { name: 'Blockscout', url: EXPLORER_URL } },
 });
 
-const pub = createPublicClient({ chain: robinhood, transport: http(RPC_URL, { timeout: 8_000, retryCount: 1 }), batch: { multicall: true } });
+const pub = createPublicClient({ chain: robinhood, transport: http(RPC_URL, { timeout: 8_000, retryCount: 1 }) });
 const store = createWalletStore({
   dataDir: DATA_DIR,
   secret: WALLET_SECRET || BOT_TOKEN,
