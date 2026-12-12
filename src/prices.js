@@ -97,10 +97,14 @@ export function createPriceFeed({ stableTokens = [] } = {}) {
 export function fmtUsd(n) {
   if (n == null || !Number.isFinite(n)) return '';
   if (n === 0) return '$0';
-  if (n < 0.01) return '<$0.01';
+  if (n < 0.01) return '~$0'; // never '<': Telegram HTML would read it as a tag
   const digits = n >= 1000 ? 0 : 2;
   return `$${n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
 // " (~$12.34)" or "" when the price is unknown
-export const usdTag = (n) => (n == null || !Number.isFinite(n) ? '' : ` (~${fmtUsd(n)})`);
+export const usdTag = (n) => {
+  if (n == null || !Number.isFinite(n)) return '';
+  const t = fmtUsd(n);
+  return ` (${t.startsWith('~') ? t : `~${t}`})`;
+};
