@@ -508,6 +508,23 @@ async function walletsView() {
     };
   }
   const [assets, px] = await Promise.all([presetAssets(), prices.snapshot(presetTokens)]);
+  // Tokens deployed (or /track-ed) per wallet, newest first, one entry per token.
+  const deployed = new Map();
+  for (const l of [...loadLaunches()].reverse()) {
+    if (!l.wallet || !l.token) continue;
+    const k = l.wallet.toLowerCase();
+    if (!deployed.has(k)) deployed.set(k, []);
+    const arr = deployed.get(k);
+    if (!arr.some((x) => x.token.toLowerCase() === l.token.toLowerCase())) arr.push(l);
+  }
+  const deployLine = (addr) => {
+    const arr = deployed.get(addr.toLowerCase()) || [];
+    if (!arr.length) return '\n🚀 Deploy: <i>belum ada</i>';
+    const MAX = 8;
+    const shown = arr.slice(0, MAX).map((l) => `<a href="${EXPLORER_URL}/token/${l.token}">$${esc(l.symbol || short(l.token))}</a>`);
+    const more = arr.length > MAX ? ` +${arr.length - MAX} lagi` : '';
+    return `\n🚀 Deploy (${arr.length}): ${shown.join(', ')}${more}`;
+  };
   let grand = 0;
   let grandKnown = false;
   const rows = await mapLimit(list, 4, async (w) => {
@@ -541,7 +558,7 @@ async function walletsView() {
         grandKnown = true;
       }
       const totalLine = known && parts.length > 1 ? `\nTotal: <b>${fmtUsd(total)}</b>` : '';
-      return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${parts.join(' · ')}${totalLine}\nIzin Pons ${gate}`;
+      return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${parts.join(' · ')}${totalLine}${deployLine(w.address)}\nIzin Pons ${gate}`;
   });
   const footer = [];
   if (grandKnown && list.length > 1) footer.push(`💰 Total semua wallet: <b>${fmtUsd(grand)}</b>`);
@@ -561,10 +578,32 @@ async function walletsView() {
 }
 
 async function showWallets(ctx, edit = false) {
-  const v = await walletsView();
-  const opts = { parse_mode: 'HTML', reply_markup: v.kb };
-  if (edit) return ctx.editMessageText(v.text, opts).catch(() => {});
-  return ctx.reply(v.text, opts);
+  try {
+    const v = await withTimeout(walletsView());
+    const opts = { parse_mode: 'HTML', reply_markup: v.kb, link_preview_options: { is_disabled: true } };
+    const visible = (t) => t.replace(/<[^>]+>/g, '').replace(/&(lt|gt|amp);/g, '_').length;
+    if (visible(v.text) > 3800) {
+      // Too long for one Telegram message: split on wallet blocks, keyboard goes on the last one.
+      const chunks = [''];
+      for (const block of v.text.split('\n\n')) {
+        const cur = chunks[chunks.length - 1];
+        if (cur && visible(cur) + visible(block) > 3500) chunks.push(block);
+        else chunks[chunks.length - 1] = cur ? `${cur}\n\n${block}` : block;
+      }
+      for (let i = 0; i < chunks.length; i++) {
+        const last = i === chunks.length - 1;
+        await ctx.reply(chunks[i], last ? opts : { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
+      }
+      return;
+    }
+    if (edit) return await ctx.editMessageText(v.text, opts).catch((e) => {
+      if (!/not modified/.test(e.message)) throw e;
+    });
+    return await ctx.reply(v.text, opts);
+  } catch (e) {
+    console.error('wallets error:', e);
+    return ctx.reply(`❌ Gagal buka wallet: ${esc(e.shortMessage || e.description || e.message)}`, { parse_mode: 'HTML' }).catch(() => {});
+  }
 }
 
 bot.command(['wallet', 'wallets'], (ctx) => showWallets(ctx));
