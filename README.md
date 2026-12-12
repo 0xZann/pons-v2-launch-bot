@@ -18,6 +18,7 @@ Bot cuma bisa dipakai user Telegram yang ID-nya lu masukin di `.env`, dan launch
 - Fee launch, launch config, dan economics dibaca langsung dari kontrak. Transaksi disimulasi dulu, jadi kalau bakal gagal, bot kasih tau alasannya tanpa buang gas
 - **Multi-wallet:** `/wallets` buat lihat semua wallet (saldo + status izin Pons) dan pilih yang aktif. `/newwallet nama` bikin wallet baru, `/importwallet nama` import private key (pesannya langsung dihapus bot), `/renamewallet` ganti nama. Tombol 🔑 nampilin private key buat backup (kehapus sendiri setelah 60 detik), tombol 🗑 buat hapus wallet
 - **`/claim`**: lihat creator fee yang siap di-claim di escrow Pons buat tiap wallet, terus claim pakai 1 tap. Fee yang masih nyangkut di curve token (sebelum graduate) bisa di-sweep pakai tombol 🧹
+- **Harga USD:** saldo wallet (ETH, USDG, PONS + total per wallet & semua wallet), fee siap claim, coin di 💼 Coin saya, jumlah kirim, notif transfer masuk, dev buy & fee launch ditampilin juga dalam USD. Harga ETH dari Coinbase/CoinGecko, token Robinhood Chain dari DexScreener, di-cache 60 detik. Cuma buat tampilan, nggak dipakai buat ngitung transaksi. Token yang belum ada di DexScreener nggak dikasih angka $
 - Di layar konfirmasi launch ada tombol **👛 Ganti wallet** buat milih wallet yang dipakai launch itu
 
 ## Setup

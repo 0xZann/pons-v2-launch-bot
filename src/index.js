@@ -23,6 +23,7 @@ import { PONS, factoryAbi, routerAbi, launchTokenWithExemptions, launchAndBuy, e
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWalletStore } from './wallets.js';
+import { createPriceFeed, fmtUsd, usdTag } from './prices.js';
 
 // ---------- config ----------
 const {
@@ -62,6 +63,19 @@ const store = createWalletStore({
 const fixedFeeRecipient = FEE_RECIPIENT && isAddress(FEE_RECIPIENT) ? getAddress(FEE_RECIPIENT) : null;
 const feeRecipientFor = (address) => fixedFeeRecipient || address;
 const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const USDG = PRESET_PAIRS.find((p) => p.symbol === 'USDG')?.address;
+const prices = createPriceFeed({ stableTokens: USDG ? [USDG] : [] });
+const presetTokens = PRESET_PAIRS.filter((p) => p.address !== zeroAddress).map((p) => getAddress(p.address));
+const presetDecimals = new Map();
+async function presetAssets() {
+  for (const a of presetTokens) {
+    if (!presetDecimals.has(a)) {
+      const d = await pub.readContract({ address: a, abi: erc20Abi, functionName: 'decimals' }).catch(() => null);
+      if (d !== null) presetDecimals.set(a, Number(d));
+    }
+  }
+  return PRESET_PAIRS.filter((p) => p.address !== zeroAddress).map((p) => ({ address: getAddress(p.address), symbol: p.symbol, decimals: presetDecimals.get(getAddress(p.address)) ?? 18 }));
+}
 
 // launches made by this bot (used to find curves to sweep)
 const launchesFile = join(DATA_DIR, 'launches.json');
@@ -297,6 +311,8 @@ function askStep(ctx, s) {
 async function advance(ctx, s) {
   s.step += 1;
   if (s.step < STEPS.length) return askStep(ctx, s);
+  const pa = s.data.pair.address === zeroAddress ? null : s.data.pair.address;
+  s.data.px = await prices.snapshot(pa ? [pa] : []).catch(() => null);
   return ctx.reply(summary(s.data), {
     parse_mode: 'HTML',
     reply_markup: confirmKeyboard(s.data),
@@ -320,7 +336,7 @@ function summary(d) {
     `Creator tax: ${tax}%`,
     `Buyback: ${d.buyback ? 'ON' : 'OFF'}`,
     `Pair: <b>${esc(d.pair.symbol)}</b>${d.pair.address === zeroAddress ? '' : ` <code>${short(d.pair.address)}</code>`}`,
-    `Dev buy: ${fmtUnits(d.buyWei, d.pair.decimals)} ${esc(d.pair.symbol)}`,
+    `Dev buy: ${fmtUnits(d.buyWei, d.pair.decimals)} ${esc(d.pair.symbol)}${d.px && d.buyWei > 0n ? usdTag(d.px.usdOf(d.pair.address === zeroAddress ? null : d.pair.address, d.buyWei, d.pair.decimals)) : ''}`,
     `Bebas snipe tax: ${d.exempt.length} wallet`,
     `Wallet launch: <b>${esc(w?.name || '-')}</b> <code>${w ? short(w.address) : '-'}</code>`,
     `Fee ke: <code>${w ? feeRecipientFor(w.address) : '-'}</code>`,
@@ -461,10 +477,16 @@ function menuKeyboard() {
 
 async function startCmd(ctx) {
   const w = store.getActive();
+  let balLine = '';
+  if (w) {
+    const [bal, px] = await Promise.all([pub.getBalance({ address: w.address }).catch(() => null), prices.snapshot()]);
+    if (bal !== null) balLine = `\nSaldo: <b>${fmtUnits(bal)} ETH</b>${usdTag(px.usdOf(null, bal))}`;
+    if (px.eth) balLine += `\n<i>1 ETH ≈ ${fmtUsd(px.eth)}</i>`;
+  }
   const lines = [
     '<b>Pons V2 Launcher</b> · Robinhood Chain',
     '',
-    w ? `Wallet aktif: <b>${esc(w.name)}</b> <code>${short(w.address)}</code>` : 'Belum ada wallet. Tap ➕ Wallet baru dulu.',
+    w ? `Wallet aktif: <b>${esc(w.name)}</b> <code>${short(w.address)}</code>${balLine}` : 'Belum ada wallet. Tap ➕ Wallet baru dulu.',
     '',
     'Pilih menu di bawah, atau buka tombol <b>Menu</b> di samping kolom chat.',
   ];
@@ -485,17 +507,47 @@ async function walletsView() {
       kb: undefined,
     };
   }
+  const [assets, px] = await Promise.all([presetAssets(), prices.snapshot(presetTokens)]);
+  let grand = 0;
+  let grandKnown = false;
   const rows = await Promise.all(
     list.map(async (w) => {
-      const [bal, can] = await Promise.all([
+      const [bal, can, ...tokBals] = await Promise.all([
         pub.getBalance({ address: w.address }).catch(() => null),
         checkCanLaunch(w.address),
+        ...assets.map((a) => pub.readContract({ address: a.address, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => null)),
       ]);
       const gate = can === null ? '?' : can ? '✅' : '❌';
       const mark = active?.address === w.address ? '👉 ' : '';
-      return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${bal === null ? '?' : formatEther(bal)} ETH · izin Pons ${gate}`;
+      let total = 0;
+      let known = false;
+      const add = (v) => {
+        if (v != null) {
+          total += v;
+          known = true;
+        }
+      };
+      const ethUsd = px.usdOf(null, bal);
+      add(ethUsd);
+      const parts = [`${bal === null ? '?' : fmtUnits(bal)} ETH${usdTag(ethUsd)}`];
+      assets.forEach((a, i) => {
+        const b = tokBals[i];
+        if (!b) return;
+        const v = px.usdOf(a.address, b, a.decimals);
+        add(v);
+        parts.push(`${fmtUnits(b, a.decimals)} ${esc(a.symbol)}${usdTag(v)}`);
+      });
+      if (known) {
+        grand += total;
+        grandKnown = true;
+      }
+      const totalLine = known && parts.length > 1 ? `\nTotal: <b>${fmtUsd(total)}</b>` : '';
+      return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${parts.join(' · ')}${totalLine}\nIzin Pons ${gate}`;
     }),
   );
+  const footer = [];
+  if (grandKnown && list.length > 1) footer.push(`💰 Total semua wallet: <b>${fmtUsd(grand)}</b>`);
+  if (px.eth) footer.push(`<i>1 ETH ≈ ${fmtUsd(px.eth)}</i>`);
   const kb = new InlineKeyboard();
   for (const w of list) {
     const isActive = active?.address === w.address;
@@ -505,7 +557,7 @@ async function walletsView() {
     kb.row();
   }
   return {
-    text: `<b>Wallet</b> (👉 = aktif)\n\n${rows.join('\n\n')}\n\n/newwallet · /importwallet · /renamewallet`,
+    text: `<b>Wallet</b> (👉 = aktif)\n\n${rows.join('\n\n')}${footer.length ? `\n\n${footer.join('\n')}` : ''}\n\n/newwallet · /importwallet · /renamewallet`,
     kb,
   };
 }
@@ -620,29 +672,45 @@ async function claimView() {
     }
   }
 
+  const px = await prices.snapshot(pairs.map((p) => p.address));
+  const btnUsd = (v) => (v == null ? '' : ` ${fmtUsd(v)}`);
+  let claimTotal = 0;
+  let claimKnown = false;
+  const addClaim = (v) => {
+    if (v != null) {
+      claimTotal += v;
+      claimKnown = true;
+    }
+  };
+
   for (const w of wallets) {
     const ethBal = await pub
       .readContract({ address: PONS.feeEscrow, abi: escrowAbi, functionName: 'balanceOf', args: [w.address] })
       .catch(() => null);
-    const parts = [`${ethBal === null ? '?' : fmtUnits(ethBal)} ETH`];
+    const ethUsd = ethBal ? px.usdOf(null, ethBal) : null;
+    addClaim(ethUsd);
+    const parts = [`${ethBal === null ? '?' : fmtUnits(ethBal)} ETH${ethBal ? usdTag(ethUsd) : ''}`];
     if (ethBal && ethBal > 0n) {
       const id = String(++claimSeq);
       claimTargets.set(id, { wallet: w.address, token: null, symbol: 'ETH' });
-      kb.text(`💸 ${fmtUnits(ethBal)} ETH · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
+      kb.text(`💸 ${fmtUnits(ethBal)} ETH${btnUsd(ethUsd)} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
     }
     for (const p of pairs) {
       const bal = await pub
         .readContract({ address: PONS.feeEscrow, abi: escrowTokenAbi, functionName: 'balanceOfToken', args: [w.address, p.address] })
         .catch(() => 0n);
       if (bal > 0n) {
-        parts.push(`${fmtUnits(bal, p.decimals)} ${esc(p.symbol)}`);
+        const v = px.usdOf(p.address, bal, p.decimals);
+        addClaim(v);
+        parts.push(`${fmtUnits(bal, p.decimals)} ${esc(p.symbol)}${usdTag(v)}`);
         const id = String(++claimSeq);
         claimTargets.set(id, { wallet: w.address, token: p.address, symbol: p.symbol });
-        kb.text(`💸 ${fmtUnits(bal, p.decimals)} ${p.symbol} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
+        kb.text(`💸 ${fmtUnits(bal, p.decimals)} ${p.symbol}${btnUsd(v)} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
       }
     }
     lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: <b>${parts.join(' + ')}</b>`);
   }
+  if (claimKnown && claimTotal > 0) lines.push('', `💰 Total siap claim: <b>${fmtUsd(claimTotal)}</b>`);
 
   const launches = loadLaunches().slice(-15);
   const pending = [];
@@ -657,7 +725,8 @@ async function claimView() {
     lines.push('', '<b>Fee nyangkut di curve</b> (perlu di-sweep dulu ke escrow):');
     for (const p of pending) {
       const pr = p.pair || ETH_PAIR;
-      lines.push(`$${esc(p.symbol)}: ${fmtUnits(p.total, pr.decimals)} ${esc(pr.symbol)} (total, belum dipotong bagian protokol)`);
+      const v = px.usdOf(pr.address === zeroAddress ? null : pr.address, p.total, pr.decimals);
+      lines.push(`$${esc(p.symbol)}: ${fmtUnits(p.total, pr.decimals)} ${esc(pr.symbol)}${usdTag(v)} (total, belum dipotong bagian protokol)`);
       kb.text(`🧹 Sweep $${p.symbol}`.slice(0, 60), `c:sweep:${p.curve}`).row();
     }
   }
@@ -892,23 +961,34 @@ async function holdingsInner(ctx, msg) {
     combos.map(({ w, l }) => pub.readContract({ address: l.token, abi: erc20Abi, functionName: 'balanceOf', args: [w.address] }).catch(() => 0n)),
   );
   const held = combos.map((c, i) => ({ ...c, bal: bals[i] })).filter((c) => c.bal > 0n);
-  const grads = await Promise.all(
-    held.map(({ l }) => pub.readContract({ address: l.curve, abi: curveTradeAbi, functionName: 'readyToGraduate' }).catch(() => false)),
-  );
+  const [grads, px] = await Promise.all([
+    Promise.all(held.map(({ l }) => pub.readContract({ address: l.curve, abi: curveTradeAbi, functionName: 'readyToGraduate' }).catch(() => false))),
+    prices.snapshot(held.map(({ l }) => l.token)),
+  ]);
+  let holdTotal = 0;
+  let holdKnown = false;
   for (let i = 0; i < held.length; i++) {
     {
       const { w, l, bal } = held[i];
       const grad = grads[i];
       const id = String(++holdSeq);
       holdTargets.set(id, { wallet: w.address, token: l.token, curve: l.curve, symbol: l.symbol, bal, pair: l.pair || ETH_PAIR });
-      lines.push(`$${esc(l.symbol)} · ${fmtUnits(bal)} · <b>${esc(w.name)}</b>${grad ? ' · udah graduate' : ''}`);
+      const v = px.usdOf(l.token, bal);
+      if (v != null) {
+        holdTotal += v;
+        holdKnown = true;
+      }
+      lines.push(`$${esc(l.symbol)} · ${fmtUnits(bal)}${usdTag(v)} · <b>${esc(w.name)}</b>${grad ? ' · udah graduate' : ''}`);
       kb.text(`🔥 Burn $${l.symbol}`.slice(0, 40), `h:b:${id}`);
       if (!grad) kb.text('💰 Sell 50%', `h:s50:${id}`).text('💰 Sell 100%', `h:s100:${id}`);
       kb.row();
     }
   }
   if (lines.length === 2) lines.push('Belum ada coin. Coin yang kebaca cuma token yang di-launch / di-/track lewat bot.');
-  else lines.push('', '<i>Sell lewat curve Pons (sebelum graduate), slippage maks 5%.</i>');
+  else {
+    if (holdKnown) lines.push('', `💰 Total: <b>${fmtUsd(holdTotal)}</b>`);
+    lines.push('', '<i>Sell lewat curve Pons (sebelum graduate), slippage maks 5%. Harga USD dari DexScreener, token yang belum kebaca nggak ada angka $-nya.</i>');
+  }
   kb.text('🔄 Refresh', 'm:holdings');
   await ctx.api.editMessageText(ctx.chat.id, msg.message_id, lines.join('\n'), { parse_mode: 'HTML', reply_markup: kb });
 }
@@ -955,7 +1035,9 @@ bot.callbackQuery(/^h:s(50|100):(\d+)$/, (ctx) =>
     const { result: out } = await pub.simulateContract({ account: w.account, address: t.curve, abi: curveTradeAbi, functionName: 'sell', args: [amt, 0n, w.address] });
     const minOut = (out * 95n) / 100n;
     const hash = await sendTx(w, { address: t.curve, abi: curveTradeAbi, functionName: 'sell', args: [amt, minOut, w.address] });
-    return `💰 Kejual ${fmtUnits(amt)} $${esc(t.symbol)} ≈ ${fmtUnits(out, t.pair.decimals)} ${esc(t.pair.symbol)}. ${txLink(hash)}`;
+    const pairAddr = t.pair.address === zeroAddress ? null : t.pair.address;
+    const px = await prices.snapshot(pairAddr ? [pairAddr] : []);
+    return `💰 Kejual ${fmtUnits(amt)} $${esc(t.symbol)} ≈ ${fmtUnits(out, t.pair.decimals)} ${esc(t.pair.symbol)}${usdTag(px.usdOf(pairAddr, out, t.pair.decimals))}. ${txLink(hash)}`;
   }, 'Sell'),
 );
 
@@ -997,7 +1079,7 @@ function sendSummary(s) {
     '',
     `Dari: <b>${esc(w?.name || '-')}</b> <code>${w ? short(w.address) : '-'}</code>`,
     `Ke: <code>${s.to}</code>`,
-    `Jumlah: <b>${s.max ? 'SEMUA (max)' : fmtUnits(s.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b>`,
+    `Jumlah: <b>${s.max ? 'SEMUA (max)' : fmtUnits(s.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b>${s.max || !s.px ? '' : usdTag(s.px.usdOf(s.asset.address, s.amount, s.asset.decimals))}`,
   ];
   if (s.asset.address) lines.push(`Token: <code>${s.asset.address}</code>`);
   lines.push('', '⚠️ Transfer on-chain <b>nggak bisa dibatalin</b>. Pastikan address tujuan bener dan ada di Robinhood Chain.');
@@ -1040,9 +1122,11 @@ async function sendStep(ctx, s, text) {
     if (to === s.wallet) throw new Error('Itu address wallet pengirim sendiri.');
     s.to = to;
     s.step = 'amount';
-    const bal = await assetBalance(s.asset, s.wallet).catch(() => null);
+    const [bal, px] = await Promise.all([assetBalance(s.asset, s.wallet).catch(() => null), prices.snapshot(s.asset.address ? [s.asset.address] : [])]);
+    s.px = px;
+    const unit = px.priceOf(s.asset.address);
     return ctx.reply(
-      `Saldo: <b>${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${esc(s.asset.symbol)}</b>\n\nKirim <b>berapa</b>? Contoh: ${s.asset.address ? '1000' : '0.01'}, atau ketik <b>max</b> buat semua${s.asset.address ? '' : ' (dipotong gas)'}.`,
+      `Saldo: <b>${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${esc(s.asset.symbol)}</b>${bal === null ? '' : usdTag(px.usdOf(s.asset.address, bal, s.asset.decimals))}${unit ? `\n<i>1 ${esc(s.asset.symbol)} ≈ ${fmtUsd(unit)}</i>` : ''}\n\nKirim <b>berapa</b>? Contoh: ${s.asset.address ? '1000' : '0.01'}, atau ketik <b>max</b> buat semua${s.asset.address ? '' : ' (dipotong gas)'}.`,
       { parse_mode: 'HTML' },
     );
   }
@@ -1116,7 +1200,8 @@ bot.callbackQuery('snd:wallet', async (ctx) => {
   s.wallet = next || s.wallet;
   const w = store.get(s.wallet);
   const bal = await assetBalance(s.asset, w.address).catch(() => null);
-  await ctx.answerCallbackQuery(`${w.name} · ${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${s.asset.symbol}`);
+  const v = bal === null || !s.px ? null : s.px.usdOf(s.asset.address, bal, s.asset.decimals);
+  await ctx.answerCallbackQuery(`${w.name} · ${bal === null ? '?' : fmtUnits(bal, s.asset.decimals)} ${s.asset.symbol}${v == null ? '' : ` (~${fmtUsd(v)})`}`);
   await ctx.editMessageText(sendSummary(s), { parse_mode: 'HTML', reply_markup: sendConfirmKb() }).catch(() => {});
 });
 
@@ -1142,7 +1227,7 @@ bot.callbackQuery('snd:go', async (ctx) => {
     await ctx.api.editMessageText(
       ctx.chat.id,
       status.message_id,
-      `✅ Kekirim <b>${fmtUnits(r.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b> dari <b>${esc(w?.name || '')}</b> ke <code>${s.to}</code>\n${txLink(r.hash)}`,
+      `✅ Kekirim <b>${fmtUnits(r.amount, s.asset.decimals)} ${esc(s.asset.symbol)}</b>${s.px ? usdTag(s.px.usdOf(s.asset.address, r.amount, s.asset.decimals)) : ''} dari <b>${esc(w?.name || '')}</b> ke <code>${s.to}</code>\n${txLink(r.hash)}`,
       { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
     );
   } catch (e) {
@@ -1303,7 +1388,7 @@ bot.callbackQuery('launch:go', async (ctx) => {
       '',
       r.token ? `CA: <code>${r.token}</code>` : 'CA: cek di tx (event nggak kebaca)',
       r.curve ? `Curve: ${addrLink(r.curve)}` : '',
-      `Fee launch: ${formatEther(r.fee)} ETH`,
+      `Fee launch: ${formatEther(r.fee)} ETH${usdTag((await prices.snapshot()).usdOf(null, r.fee))}`,
       txLink(r.hash),
       r.token ? `<a href="${EXPLORER_URL}/token/${r.token}">Lihat token di explorer</a>` : '',
     ].filter(Boolean);
@@ -1381,7 +1466,8 @@ async function checkIncoming() {
       const prev = lastBal.get(key);
       lastBal.set(key, bal);
       if (prev !== undefined && bal > prev) {
-        const text = `📥 <b>Transfer masuk</b>\n+${fmtUnits(bal - prev, a.decimals)} ${a.symbol} ke <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSaldo: ${fmtUnits(bal, a.decimals)} ${a.symbol}`;
+        const px = await prices.snapshot(a.address ? [a.address] : []);
+        const text = `📥 <b>Transfer masuk</b>\n+${fmtUnits(bal - prev, a.decimals)} ${a.symbol}${usdTag(px.usdOf(a.address, bal - prev, a.decimals))} ke <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSaldo: ${fmtUnits(bal, a.decimals)} ${a.symbol}${usdTag(px.usdOf(a.address, bal, a.decimals))}`;
         for (const id of allowed) await bot.api.sendMessage(id, text, { parse_mode: 'HTML' }).catch(() => {});
       }
     }
