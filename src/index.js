@@ -510,8 +510,7 @@ async function walletsView() {
   const [assets, px] = await Promise.all([presetAssets(), prices.snapshot(presetTokens)]);
   let grand = 0;
   let grandKnown = false;
-  const rows = await Promise.all(
-    list.map(async (w) => {
+  const rows = await mapLimit(list, 4, async (w) => {
       const [bal, can, ...tokBals] = await Promise.all([
         pub.getBalance({ address: w.address }).catch(() => null),
         checkCanLaunch(w.address),
@@ -543,8 +542,7 @@ async function walletsView() {
       }
       const totalLine = known && parts.length > 1 ? `\nTotal: <b>${fmtUsd(total)}</b>` : '';
       return `${mark}<b>${esc(w.name)}</b>${w.source === 'env' ? ' (env)' : ''}\n<code>${w.address}</code>\n${parts.join(' · ')}${totalLine}\nIzin Pons ${gate}`;
-    }),
-  );
+  });
   const footer = [];
   if (grandKnown && list.length > 1) footer.push(`💰 Total semua wallet: <b>${fmtUsd(grand)}</b>`);
   if (px.eth) footer.push(`<i>1 ETH ≈ ${fmtUsd(px.eth)}</i>`);
@@ -654,25 +652,68 @@ function pairsToCheck() {
   return [...map.values()];
 }
 
+// Run async jobs with at most `limit` in flight (keeps the RPC from rate-limiting us).
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  const worker = async () => {
+    while (i < items.length) {
+      const k = i++;
+      out[k] = await fn(items[k], k);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+const pairDecimals = new Map();
+
 async function claimView() {
   const wallets = store.list();
   if (!wallets.length) return { text: 'Belum ada wallet.', kb: undefined };
   const kb = new InlineKeyboard();
   const lines = ['<b>Creator fee</b>', ''];
-  claimTargets.clear();
 
   if (fixedFeeRecipient && !store.get(fixedFeeRecipient)) {
     lines.push(`⚠️ FEE_RECIPIENT diset ke <code>${short(fixedFeeRecipient)}</code> (bukan wallet bot), jadi fee token baru harus di-claim dari wallet itu.`, '');
   }
 
   const pairs = pairsToCheck();
-  for (const p of pairs) {
-    if (p.decimals == null) {
-      p.decimals = Number(await pub.readContract({ address: p.address, abi: erc20Abi, functionName: 'decimals' }).catch(() => 18));
-    }
-  }
+  await Promise.all(
+    pairs.map(async (p) => {
+      if (p.decimals != null) return;
+      if (!pairDecimals.has(p.address)) {
+        const d = await pub.readContract({ address: p.address, abi: erc20Abi, functionName: 'decimals' }).catch(() => null);
+        if (d !== null) pairDecimals.set(p.address, Number(d));
+      }
+      p.decimals = pairDecimals.get(p.address) ?? 18;
+    }),
+  );
 
-  const px = await prices.snapshot(pairs.map((p) => p.address));
+  // Every on-chain read for this screen, run in parallel (max 12 at a time).
+  const seenCurve = new Set();
+  const launches = loadLaunches()
+    .slice(-15)
+    .filter((l) => (seenCurve.has(l.curve.toLowerCase()) ? false : seenCurve.add(l.curve.toLowerCase())));
+  const jobs = [
+    ...wallets.map((w) => () =>
+      pub.readContract({ address: PONS.feeEscrow, abi: escrowAbi, functionName: 'balanceOf', args: [w.address] }).catch(() => null)),
+    ...wallets.flatMap((w) =>
+      pairs.map((p) => () =>
+        pub.readContract({ address: PONS.feeEscrow, abi: escrowTokenAbi, functionName: 'balanceOfToken', args: [w.address, p.address] }).catch(() => 0n),
+      ),
+    ),
+    ...launches.flatMap((l) => [
+      () => pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'quoteFeeBalance' }).catch(() => 0n),
+      () => pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'creatorTaxBalance' }).catch(() => 0n),
+    ]),
+  ];
+  const [results, px] = await Promise.all([mapLimit(jobs, 12, (job) => job()), prices.snapshot(pairs.map((p) => p.address))]);
+  const ethBals = results.slice(0, wallets.length);
+  const tokBals = results.slice(wallets.length, wallets.length + wallets.length * pairs.length);
+  const curveBals = results.slice(wallets.length + wallets.length * pairs.length);
+
+  claimTargets.clear();
   const btnUsd = (v) => (v == null ? '' : ` ${fmtUsd(v)}`);
   let claimTotal = 0;
   let claimKnown = false;
@@ -683,51 +724,51 @@ async function claimView() {
     }
   };
 
-  for (const w of wallets) {
-    const ethBal = await pub
-      .readContract({ address: PONS.feeEscrow, abi: escrowAbi, functionName: 'balanceOf', args: [w.address] })
-      .catch(() => null);
-    const ethUsd = ethBal ? px.usdOf(null, ethBal) : null;
-    addClaim(ethUsd);
-    const parts = [`${ethBal === null ? '?' : fmtUnits(ethBal)} ETH${ethBal ? usdTag(ethUsd) : ''}`];
+  let emptyWallets = 0;
+  wallets.forEach((w, wi) => {
+    const ethBal = ethBals[wi];
+    const parts = [];
     if (ethBal && ethBal > 0n) {
+      const ethUsd = px.usdOf(null, ethBal);
+      addClaim(ethUsd);
+      parts.push(`${fmtUnits(ethBal)} ETH${usdTag(ethUsd)}`);
       const id = String(++claimSeq);
       claimTargets.set(id, { wallet: w.address, token: null, symbol: 'ETH' });
       kb.text(`💸 ${fmtUnits(ethBal)} ETH${btnUsd(ethUsd)} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
     }
-    for (const p of pairs) {
-      const bal = await pub
-        .readContract({ address: PONS.feeEscrow, abi: escrowTokenAbi, functionName: 'balanceOfToken', args: [w.address, p.address] })
-        .catch(() => 0n);
-      if (bal > 0n) {
-        const v = px.usdOf(p.address, bal, p.decimals);
-        addClaim(v);
-        parts.push(`${fmtUnits(bal, p.decimals)} ${esc(p.symbol)}${usdTag(v)}`);
-        const id = String(++claimSeq);
-        claimTargets.set(id, { wallet: w.address, token: p.address, symbol: p.symbol });
-        kb.text(`💸 ${fmtUnits(bal, p.decimals)} ${p.symbol}${btnUsd(v)} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
-      }
+    pairs.forEach((p, pi) => {
+      const bal = tokBals[wi * pairs.length + pi];
+      if (!bal || bal <= 0n) return;
+      const v = px.usdOf(p.address, bal, p.decimals);
+      addClaim(v);
+      parts.push(`${fmtUnits(bal, p.decimals)} ${esc(p.symbol)}${usdTag(v)}`);
+      const id = String(++claimSeq);
+      claimTargets.set(id, { wallet: w.address, token: p.address, symbol: p.symbol });
+      kb.text(`💸 ${fmtUnits(bal, p.decimals)} ${p.symbol}${btnUsd(v)} · ${w.name}`.slice(0, 60), `c:ct:${id}`).row();
+    });
+    if (!parts.length) {
+      if (ethBal === null) lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: ? (RPC gagal, tap Refresh)`);
+      else emptyWallets++;
+      return;
     }
     lines.push(`👛 <b>${esc(w.name)}</b> <code>${short(w.address)}</code>\nSiap claim: <b>${parts.join(' + ')}</b>`);
-  }
+  });
+  if (emptyWallets === wallets.length) lines.push('Belum ada fee yang siap di-claim.');
+  else if (emptyWallets) lines.push('', `<i>${emptyWallets} wallet lain belum ada fee.</i>`);
   if (claimKnown && claimTotal > 0) lines.push('', `💰 Total siap claim: <b>${fmtUsd(claimTotal)}</b>`);
 
-  const launches = loadLaunches().slice(-15);
   const pending = [];
-  for (const l of launches) {
-    const [q, t] = await Promise.all([
-      pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'quoteFeeBalance' }).catch(() => 0n),
-      pub.readContract({ address: l.curve, abi: curveAbi, functionName: 'creatorTaxBalance' }).catch(() => 0n),
-    ]);
-    if (q + t > 0n) pending.push({ ...l, total: q + t });
-  }
+  launches.forEach((l, i) => {
+    const total = (curveBals[i * 2] || 0n) + (curveBals[i * 2 + 1] || 0n);
+    if (total > 0n) pending.push({ ...l, total });
+  });
   if (pending.length) {
     lines.push('', '<b>Fee nyangkut di curve</b> (perlu di-sweep dulu ke escrow):');
     for (const p of pending) {
       const pr = p.pair || ETH_PAIR;
       const v = px.usdOf(pr.address === zeroAddress ? null : pr.address, p.total, pr.decimals);
       lines.push(`$${esc(p.symbol)}: ${fmtUnits(p.total, pr.decimals)} ${esc(pr.symbol)}${usdTag(v)} (total, belum dipotong bagian protokol)`);
-      kb.text(`🧹 Sweep $${p.symbol}`.slice(0, 60), `c:sweep:${p.curve}`).row();
+      kb.text(`🧹 Sweep $${p.symbol}${btnUsd(v)}`.slice(0, 60), `c:sweep:${p.curve}`).row();
     }
   }
 
@@ -736,8 +777,21 @@ async function claimView() {
   return { text: lines.join('\n'), kb };
 }
 
+// Never leave a screen stuck on "⏳": give up after 30s with a retry button.
+function withTimeout(promise, ms = 30_000) {
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('RPC kelamaan (>30 detik). Coba lagi bentar.')), ms)),
+  ]);
+}
+
 async function showClaim(ctx, edit = false) {
-  const v = await claimView();
+  let v;
+  try {
+    v = await withTimeout(claimView());
+  } catch (e) {
+    v = { text: `❌ Gagal ngecek fee: ${esc(e.shortMessage || e.message)}`, kb: new InlineKeyboard().text('🔄 Coba lagi', 'c:refresh') };
+  }
   const opts = { parse_mode: 'HTML', reply_markup: v.kb };
   if (edit) return ctx.editMessageText(v.text, opts).catch(() => {});
   return ctx.reply(v.text, opts);
@@ -754,8 +808,20 @@ async function sendTx(w, params) {
 
 async function claimCmd(ctx) {
   const msg = await ctx.reply('⏳ Ngecek fee...');
-  const v = await claimView();
-  await ctx.api.editMessageText(ctx.chat.id, msg.message_id, v.text, { parse_mode: 'HTML', reply_markup: v.kb });
+  const t0 = Date.now();
+  try {
+    const v = await withTimeout(claimView());
+    await ctx.api.editMessageText(ctx.chat.id, msg.message_id, v.text, { parse_mode: 'HTML', reply_markup: v.kb });
+  } catch (e) {
+    console.error('claim error:', e);
+    await ctx.api
+      .editMessageText(ctx.chat.id, msg.message_id, `❌ Gagal ngecek fee: ${esc(e.shortMessage || e.message)}`, {
+        parse_mode: 'HTML',
+        reply_markup: new InlineKeyboard().text('🔄 Coba lagi', 'c:refresh'),
+      })
+      .catch(() => {});
+  }
+  console.log(`/claim ${Date.now() - t0}ms`);
 }
 
 bot.command('claim', (ctx) => claimCmd(ctx));
@@ -1492,6 +1558,10 @@ function startWatcher() {
 
 async function startBot() {
   await setCommandMenu();
+  prices.startRefresher(() => [
+    ...presetTokens,
+    ...loadLaunches().flatMap((l) => [l.token, l.pair && l.pair.address !== zeroAddress ? l.pair.address : null]),
+  ]);
   startWatcher();
   for (let attempt = 1; ; attempt++) {
     try {

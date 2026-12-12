@@ -7,7 +7,7 @@ import { formatUnits, getAddress } from 'viem';
 const TTL = 60_000;
 const DEX_CHAIN = 'robinhood';
 
-async function getJson(url, ms = 5_000) {
+async function getJson(url, ms = 4_000) {
   const res = await fetch(url, { signal: AbortSignal.timeout(ms), headers: { accept: 'application/json' } });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -21,22 +21,22 @@ export function createPriceFeed({ stableTokens = [] } = {}) {
 
   async function ethUsd() {
     if (eth.value && Date.now() - eth.at < TTL) return eth.value;
-    const sources = [
-      async () => Number((await getJson('https://api.coinbase.com/v2/prices/ETH-USD/spot')).data.amount),
-      async () => Number((await getJson('https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd')).ethereum.usd),
-    ];
-    for (const src of sources) {
-      try {
-        const v = await src();
-        if (Number.isFinite(v) && v > 0) {
-          eth = { value: v, at: Date.now() };
-          return v;
-        }
-      } catch {
-        /* next source */
-      }
+    const ok = (v) => {
+      if (!Number.isFinite(v) || v <= 0) throw new Error('bad price');
+      return v;
+    };
+    try {
+      // both sources in parallel, first good answer wins
+      const v = await Promise.any([
+        getJson('https://api.coinbase.com/v2/prices/ETH-USD/spot').then((j) => ok(Number(j.data.amount))),
+        getJson('https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd').then((j) => ok(Number(j.ethereum.usd))),
+      ]);
+      eth = { value: v, at: Date.now() };
+      return v;
+    } catch {
+      if (ethFromDex) eth = { value: ethFromDex, at: Date.now() - TTL / 2 };
+      return eth.value; // stale is better than nothing
     }
-    return ethFromDex || eth.value; // stale is better than nothing
   }
 
   async function tokenUsd(addresses) {
@@ -68,10 +68,14 @@ export function createPriceFeed({ stableTokens = [] } = {}) {
     return new Map(want.map((a) => [a, tokens.get(a)?.value ?? null]));
   }
 
-  // One call per screen: fetch everything it needs, then format synchronously.
-  async function snapshot(tokenAddresses = []) {
-    const [tokenMap, e] = await Promise.all([tokenUsd(tokenAddresses).catch(() => new Map()), ethUsd().catch(() => null)]);
-    const priceOf = (address) => (address ? tokenMap.get(getAddress(address)) ?? null : e);
+  // One call per screen. Waits at most maxWait ms for fresh prices; after that it uses
+  // whatever is cached and lets the fetch finish in the background, so a slow price API
+  // never holds up a Telegram screen.
+  async function snapshot(tokenAddresses = [], maxWait = 1_500) {
+    const fetching = Promise.all([tokenUsd(tokenAddresses).catch(() => null), ethUsd().catch(() => null)]);
+    await Promise.race([fetching, new Promise((r) => setTimeout(r, maxWait))]);
+    const e = eth.value;
+    const priceOf = (address) => (address ? tokens.get(getAddress(address))?.value ?? null : e);
     const usdOf = (address, amount, decimals = 18) => {
       const p = priceOf(address);
       if (p == null || amount == null) return null;
@@ -80,7 +84,14 @@ export function createPriceFeed({ stableTokens = [] } = {}) {
     return { eth: e, priceOf, usdOf };
   }
 
-  return { ethUsd, tokenUsd, snapshot };
+  // Keep prices warm in the background so screens rarely wait at all.
+  function startRefresher(getAddresses, every = 45_000) {
+    const tick = () => Promise.all([tokenUsd(getAddresses()).catch(() => {}), ethUsd().catch(() => {})]);
+    tick();
+    setInterval(tick, every).unref?.();
+  }
+
+  return { ethUsd, tokenUsd, snapshot, startRefresher };
 }
 
 export function fmtUsd(n) {
